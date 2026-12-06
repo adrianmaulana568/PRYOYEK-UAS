@@ -1,0 +1,6 @@
+{
+  "name": "UB Sport Center",
+  "description": "Responsive web platform for UB Sport Center (Universitas Brawijaya) featuring a public portal, real-time RFID occupancy admin dashboard, fullscreen kiosk check-in, and design system deliverables.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

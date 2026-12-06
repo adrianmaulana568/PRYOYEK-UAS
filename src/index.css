@@ -1,0 +1,136 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* Colors — DESAIN.md Tokens */
+  --color-polar-white: #f5f5f7;
+  --color-absolute-black: #000000;
+  --color-carbon: #111111;
+  --color-white: #ffffff;
+  --color-graphite: #1d1d1f;
+  --color-steel: #86868b;
+  --color-divider-gray: #6e6e73;
+  --color-control-charcoal: #333336;
+  --color-glyph-silver: #cccccc;
+  --color-battery-green: #00d959;
+  --color-link-blue: #0066cc;
+  --color-purchase-blue: #0071e3;
+  --color-launch-orange: #ff791b;
+  --color-new-orange: #b64400;
+  --color-ember-black: #311400;
+
+  /* Typography */
+  --font-sf-pro-display: 'SF Pro Display', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sf-pro-text: 'SF Pro Text', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+:root {
+  --color-polar-white: #f5f5f7;
+  --color-absolute-black: #000000;
+  --color-carbon: #111111;
+  --color-white: #ffffff;
+  --color-graphite: #1d1d1f;
+  --color-steel: #86868b;
+  --color-divider-gray: #6e6e73;
+  --color-control-charcoal: #333336;
+  --color-glyph-silver: #cccccc;
+  --color-battery-green: #00d959;
+  --color-link-blue: #0066cc;
+  --color-purchase-blue: #0071e3;
+  --color-launch-orange: #ff791b;
+  --color-new-orange: #b64400;
+  --color-ember-black: #311400;
+
+  --font-sf-pro-display: 'SF Pro Display', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sf-pro-text: 'SF Pro Text', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+
+  /* Bright Default Admin Surface Mapping */
+  --ub-primary: #0071e3;
+  --ub-primary-hover: #0077ed;
+  --ub-accent: #ff791b;
+  --ub-accent-bright: #b64400;
+  --ub-canvas: #f5f5f7;
+  --ub-surface: #ffffff;
+  --ub-border: #d2d2d7;
+  --ub-text: #1d1d1f;
+  --ub-muted: #6e6e73;
+  --ub-success: #008a38;
+  --ub-warning: #b64400;
+  --ub-danger: #dc2626;
+  --ub-info: #0071e3;
+}
+
+.dark {
+  --ub-primary: #0071e3;
+  --ub-primary-hover: #0077ed;
+  --ub-accent: #ff791b;
+  --ub-accent-bright: #b64400;
+  --ub-canvas: #111111;
+  --ub-surface: #000000;
+  --ub-border: #333336;
+  --ub-text: #f5f5f7;
+  --ub-muted: #86868b;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sf-pro-text);
+    scroll-behavior: smooth;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-sf-pro-display);
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes rfidPulse {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateY(-6px) scale(1.03);
+    opacity: 1;
+  }
+}
+
+.animate-rfid-tap {
+  animation: rfidPulse 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes rowArrival {
+  0% {
+    background-color: rgba(0, 113, 227, 0.14);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.animate-row-arrival {
+  animation: rowArrival 1.5s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-rfid-tap,
+  .animate-row-arrival {
+    animation: none !important;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
