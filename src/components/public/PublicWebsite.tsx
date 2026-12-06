@@ -1,1332 +1,2177 @@
-import React, { useEffect, useRef, useState } from 'react';
-import './PublicWebsite.css';
-import heroImage from '../../assets/images/hero_ub_sports_1795877278497.jpg';
+import { DatabaseSync } from 'node:sqlite';
+import { LOST_KEY_FINE_AMOUNT } from '../src/data/mockData.ts';
+import type {
+  ActivityFeedItem,
+  AuditLogEntry,
+  CardStatus,
+  CheckInSession,
+  FineRecord,
+  KioskPayload,
+  KioskState,
+  LockerAssignmentStatus,
+  LockerHistoryEntry,
+  LockerRecord,
+  LockerStatus,
+  MemberAccountStatus,
+  MemberCategory,
+  MemberRecord,
+  MembershipHistoryRecord,
+  MembershipPackage,
+  PaymentStatus,
+  RejectionReason,
+  RfidCardRecord,
+  RfidDevice,
+  SessionStatus,
+  VisitHistoryItem,
+} from '../src/types/sportCenter.ts';
 import {
-  ArrowRight,
-  ArrowUpRight,
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  Instagram,
-  Mail,
-  MapPin,
-  Menu,
-  MessageCircle,
-  Plus,
-  ShieldCheck,
-  X,
-  Youtube,
-} from 'lucide-react';
-import {
-  FACILITIES,
-  FAQ_ITEMS,
-  GALLERY_ITEMS,
-  MEMBERSHIP_PACKAGES,
-  OPERATING_HOURS,
-} from '../../data/mockData';
-import type { FacilityInfo, GalleryItem, MembershipPackage } from '../../types/sportCenter';
-import { formatIndoDate, getOccupancyLevel, validateRegistrationForm } from '../../utils/operations';
-import {
-  Badge,
-  Button,
-  Input,
-  Modal,
-  Select,
-  UbLogoMark,
-} from '../ui/DesignSystemPrimitives';
+  addMonthsToIsoDate,
+  computeAdminDashboardStats,
+  evaluateGymTap,
+  formatIndoDate,
+  formatLockerCode,
+  formatRupiah,
+  formatSecondsHMS,
+  formatWibTime,
+  getFirstName,
+  getWibDateKey,
+  isSessionOpen,
+  TOTAL_LOCKER_KEYS,
+} from '../src/utils/operations.ts';
 
-interface PublicWebsiteProps {
-  totalOccupied: number;
-  totalCapacity: number;
-  facilityCounts: Record<string, number>;
-  packages?: MembershipPackage[];
-  registerTrigger?: number;
-  onOpenAdmin: () => void;
-  onNotify: (message: string, tone?: 'success' | 'danger' | 'info') => void;
+export class DomainError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(message: string, statusCode = 400, code = 'DOMAIN_ERROR') {
+    super(message);
+    this.name = 'DomainError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
 }
 
-const NAV_LINKS = [
-  { href: '#home', label: 'Home' },
-  { href: '#about', label: 'About' },
-  { href: '#fasilitas', label: 'Fasilitas' },
-  { href: '#membership', label: 'Membership' },
-  { href: '#galeri', label: 'Galeri' },
-  { href: '#faq', label: 'FAQ' },
-  { href: '#kontak', label: 'Kontak' },
-];
-
-const ABOUT_PILLARS = [
-  {
-    number: '01',
-    title: 'Standar Arena Kompetisi',
-    desc: 'Lapangan badminton karpet BWF, basket maple bersertifikat FIBA, dan kolam semi-Olimpiade 8 lintasan dengan filtrasi ozon.',
-  },
-  {
-    number: '02',
-    title: 'Akses Kartu RFID Terintegrasi',
-    desc: 'Check-in cepat di kiosk gerbang utama menggunakan KTM chip mahasiswa atau kartu anggota tanpa antre di meja resepsionis.',
-  },
-  {
-    number: '03',
-    title: 'Inklusif bagi Sivitas & Publik',
-    desc: 'Melayani mahasiswa, dosen, tenaga kependidikan Universitas Brawijaya, serta alumni dan masyarakat umum Kota Malang.',
-  },
-];
-
-export function PublicWebsite({
-  totalOccupied,
-  totalCapacity,
-  facilityCounts,
-  packages = MEMBERSHIP_PACKAGES,
-  registerTrigger = 0,
-  onOpenAdmin,
-  onNotify,
-}: PublicWebsiteProps) {
-  const publicSiteRef = useRef<HTMLDivElement>(null);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [selectedFacility, setSelectedFacility] = useState<FacilityInfo | null>(null);
-  const [closeLookId, setCloseLookId] = useState<string>(FACILITIES[0].id);
-  const [galleryFilter, setGalleryFilter] = useState<'Semua' | 'Fasilitas' | 'Event' | 'Komunitas'>('Semua');
-  const [lightboxItem, setLightboxItem] = useState<GalleryItem | null>(null);
-  const [openFaqId, setOpenFaqId] = useState<string>(FAQ_ITEMS[0].id);
-
-  const [registerModalOpen, setRegisterModalOpen] = useState(false);
-  const [regForm, setRegForm] = useState({
-    fullName: '',
-    email: '',
-    phone: '',
-    category: 'Mahasiswa UB',
-    nimOrId: '',
-  });
-  const [regErrors, setRegErrors] = useState<Record<string, string>>({});
-  const [regSubmitted, setRegSubmitted] = useState(false);
-
-  useEffect(() => {
-    if (registerTrigger > 0) {
-      setRegSubmitted(false);
-      setRegErrors({});
-      setRegisterModalOpen(true);
+function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const res = fn();
+    db.exec('COMMIT;');
+    return res;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // Ignore rollback failure if already rolled back
     }
-  }, [registerTrigger]);
+    throw err;
+  }
+}
 
-  useEffect(() => {
-    const publicSite = publicSiteRef.current;
-    if (!publicSite || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+function makeId(prefix: string, nowMs: number): string {
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `${prefix}-${nowMs}-${rand}`;
+}
 
-    let currentPosition = 0;
-    let targetPosition = 0;
-    let animationFrame: number | undefined;
+export interface FullAppState {
+  members: MemberRecord[];
+  sessions: CheckInSession[];
+  lockers: LockerRecord[];
+  fines: FineRecord[];
+  devices: RfidDevice[];
+  packages: MembershipPackage[];
+  activityFeed: ActivityFeedItem[];
+  auditLogs: AuditLogEntry[];
+  stats: ReturnType<typeof computeAdminDashboardStats>;
+  lastUpdatedMs: number;
+}
 
-    const animateGradient = () => {
-      animationFrame = undefined;
-      currentPosition += (targetPosition - currentPosition) * 0.12;
-      publicSite.style.setProperty('--public-gradient-position', `${currentPosition * 100}%`);
+export function getFullState(db: DatabaseSync, nowMs: number = Date.now()): FullAppState {
+  const memberRows = db.prepare('SELECT * FROM members ORDER BY registered_at DESC, name ASC').all() as Array<Record<string, unknown>>;
+  const cardRows = db.prepare('SELECT * FROM rfid_cards ORDER BY id DESC').all() as Array<Record<string, unknown>>;
+  const memHistRows = db.prepare('SELECT * FROM membership_history ORDER BY sort_order DESC, created_at DESC').all() as Array<Record<string, unknown>>;
+  const memberAuditRows = db.prepare('SELECT * FROM member_audit_trail ORDER BY created_ms DESC').all() as Array<Record<string, unknown>>;
+  const sessionRows = db.prepare('SELECT * FROM attendance_sessions ORDER BY created_ms DESC').all() as Array<Record<string, unknown>>;
+  const lockerRows = db.prepare('SELECT * FROM lockers ORDER BY key_number ASC').all() as Array<Record<string, unknown>>;
+  const assignmentRows = db.prepare('SELECT * FROM locker_assignments ORDER BY created_ms DESC').all() as Array<Record<string, unknown>>;
+  const fineRows = db.prepare('SELECT * FROM fines ORDER BY created_ms DESC').all() as Array<Record<string, unknown>>;
+  const deviceRows = db.prepare('SELECT * FROM devices ORDER BY id ASC').all() as Array<Record<string, unknown>>;
+  const packageRows = db.prepare('SELECT * FROM packages ORDER BY sort_order ASC').all() as Array<Record<string, unknown>>;
+  const activityRows = db.prepare('SELECT * FROM activity_logs ORDER BY created_ms DESC LIMIT 250').all() as Array<Record<string, unknown>>;
+  const auditRows = db.prepare('SELECT * FROM audit_logs ORDER BY created_ms DESC LIMIT 250').all() as Array<Record<string, unknown>>;
 
-      if (Math.abs(targetPosition - currentPosition) > 0.001) {
-        animationFrame = window.requestAnimationFrame(animateGradient);
-      } else {
-        currentPosition = targetPosition;
-        publicSite.style.setProperty('--public-gradient-position', `${currentPosition * 100}%`);
-      }
-    };
-
-    const updateGradientTarget = () => {
-      const scrollableHeight = Math.max(
-        document.documentElement.scrollHeight - window.innerHeight,
-        1
-      );
-      targetPosition = Math.min(window.scrollY / scrollableHeight, 1);
-      if (animationFrame === undefined) {
-        animationFrame = window.requestAnimationFrame(animateGradient);
-      }
-    };
-
-    window.addEventListener('scroll', updateGradientTarget, { passive: true });
-    window.addEventListener('resize', updateGradientTarget);
-    updateGradientTarget();
-
-    return () => {
-      window.removeEventListener('scroll', updateGradientTarget);
-      window.removeEventListener('resize', updateGradientTarget);
-      if (animationFrame !== undefined) window.cancelAnimationFrame(animationFrame);
-    };
-  }, []);
-
-  const occupancyLevel = getOccupancyLevel(totalOccupied, totalCapacity);
-  const occupancyLabel =
-    occupancyLevel === 'full'
-      ? 'Padat'
-      : occupancyLevel === 'medium'
-      ? 'Sedang'
-      : 'Lancar';
-
-  const closeLookFacility = FACILITIES.find((f) => f.id === closeLookId) ?? FACILITIES[0];
-  const closeLookOccupied = facilityCounts[closeLookFacility.id] ?? 0;
-
-  const filteredGallery =
-    galleryFilter === 'Semua'
-      ? GALLERY_ITEMS
-      : GALLERY_ITEMS.filter((item) => item.category === galleryFilter);
-
-  useEffect(() => {
-    if (!lightboxItem) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setLightboxItem(null);
-      } else if (e.key === 'ArrowRight') {
-        const idx = filteredGallery.findIndex((g) => g.id === lightboxItem.id);
-        if (idx >= 0) {
-          setLightboxItem(filteredGallery[(idx + 1) % filteredGallery.length]);
-        }
-      } else if (e.key === 'ArrowLeft') {
-        const idx = filteredGallery.findIndex((g) => g.id === lightboxItem.id);
-        if (idx >= 0) {
-          setLightboxItem(
-            filteredGallery[(idx - 1 + filteredGallery.length) % filteredGallery.length]
-          );
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxItem, filteredGallery]);
-
-  const activePublicPackages = packages.filter((p) => p.active);
-
-  const openRegistration = (pkg?: MembershipPackage) => {
-    setRegSubmitted(false);
-    setRegErrors({});
-    if (pkg) {
-      setRegForm((prev) => ({ ...prev, category: pkg.name }));
-    } else if (activePublicPackages[0]) {
-      setRegForm((prev) => ({ ...prev, category: activePublicPackages[0].name }));
-    }
-    setRegisterModalOpen(true);
-  };
-
-  const handleRegistrationSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const errs = validateRegistrationForm({
-      fullName: regForm.fullName,
-      email: regForm.email,
-      phone: regForm.phone,
-      category: regForm.category,
+  const cardsByMember = new Map<string, RfidCardRecord[]>();
+  for (const r of cardRows) {
+    const memberId = String(r.member_id);
+    const list = cardsByMember.get(memberId) ?? [];
+    list.push({
+      uid: String(r.uid),
+      status: r.status as CardStatus,
+      issuedDate: String(r.issued_date),
+      revokedDate: r.revoked_date ? String(r.revoked_date) : undefined,
+      reason: r.reason ? String(r.reason) : undefined,
     });
-    setRegErrors(errs);
-    if (Object.keys(errs).length > 0) return;
-    setRegSubmitted(true);
-    onNotify(
-      `Permohonan informasi pra-pendaftaran ${regForm.category} atas nama ${regForm.fullName} tercatat.`,
-      'success'
-    );
+    cardsByMember.set(memberId, list);
+  }
+
+  const memHistByMember = new Map<string, MembershipHistoryRecord[]>();
+  for (const r of memHistRows) {
+    const memberId = String(r.member_id);
+    const list = memHistByMember.get(memberId) ?? [];
+    list.push({
+      id: String(r.id),
+      planId: String(r.plan_id),
+      planName: String(r.plan_name),
+      startsAt: String(r.starts_at),
+      endsAt: String(r.ends_at),
+      state: r.state as MemberRecord['membership']['status'],
+      paymentStatus: r.payment_status as PaymentStatus,
+      amountPaid: Number(r.amount_paid),
+      paymentMethod: String(r.payment_method),
+      createdAt: String(r.created_at),
+    });
+    memHistByMember.set(memberId, list);
+  }
+
+  const auditByMember = new Map<string, MemberRecord['auditTrail']>();
+  for (const r of memberAuditRows) {
+    const memberId = String(r.member_id);
+    const list = auditByMember.get(memberId) ?? [];
+    list.push({
+      id: String(r.id),
+      timestamp: String(r.timestamp),
+      actor: String(r.actor),
+      action: String(r.action),
+      detail: String(r.detail),
+    });
+    auditByMember.set(memberId, list);
+  }
+
+  const assignmentsByKey = new Map<number, LockerHistoryEntry[]>();
+  const assignmentsByMember = new Map<string, LockerHistoryEntry[]>();
+  for (const r of assignmentRows) {
+    const entry: LockerHistoryEntry = {
+      id: String(r.id),
+      keyNumber: Number(r.key_number),
+      lockerCode: String(r.locker_code),
+      memberId: String(r.member_id),
+      memberInstitutionalId: r.member_institutional_id ? String(r.member_institutional_id) : undefined,
+      memberName: String(r.member_name),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      takenAt: String(r.taken_at),
+      tapOutAt: r.tap_out_at ? String(r.tap_out_at) : null,
+      durationSeconds: r.duration_seconds != null ? Number(r.duration_seconds) : null,
+      returnedAt: r.returned_at ? String(r.returned_at) : null,
+      confirmedAt: r.confirmed_at ? String(r.confirmed_at) : null,
+      confirmedBy: r.confirmed_by ? String(r.confirmed_by) : null,
+      status: r.status as LockerAssignmentStatus,
+      note: r.note ? String(r.note) : undefined,
+    };
+    const keyList = assignmentsByKey.get(entry.keyNumber) ?? [];
+    keyList.push(entry);
+    assignmentsByKey.set(entry.keyNumber, keyList);
+
+    const memList = assignmentsByMember.get(entry.memberId) ?? [];
+    memList.push(entry);
+    assignmentsByMember.set(entry.memberId, memList);
+  }
+
+  const visitsByMember = new Map<string, VisitHistoryItem[]>();
+  for (const r of sessionRows) {
+    const memberId = String(r.member_id);
+    const checkedInAt = String(r.checked_in_at);
+    const checkOutAt = r.check_out_at ? String(r.check_out_at) : null;
+    const durationSec =
+      r.duration_seconds != null
+        ? Number(r.duration_seconds)
+        : Math.max(0, Math.floor((nowMs - Date.parse(checkedInAt)) / 1000));
+    const list = visitsByMember.get(memberId) ?? [];
+    list.push({
+      id: String(r.session_id),
+      facility: String(r.facility),
+      checkedInAt,
+      checkOutAt,
+      durationMinutes: Math.max(0, Math.round(durationSec / 60)),
+      lockerNumber: r.locker_number != null ? Number(r.locker_number) : null,
+      deviceName: String(r.device_name),
+      status: r.status as SessionStatus,
+    });
+    visitsByMember.set(memberId, list);
+  }
+
+  const members: MemberRecord[] = memberRows.map((r) => {
+    const id = String(r.id);
+    return {
+      id,
+      name: String(r.name),
+      photoUrl: r.photo_url ? String(r.photo_url) : undefined,
+      photoConsentAt: r.photo_consent_at ? String(r.photo_consent_at) : undefined,
+      category: r.category as MemberCategory,
+      institutionalId: String(r.institutional_id),
+      institutionalIdApproved: Boolean(r.institutional_id_approved),
+      facultyOrUnit: String(r.faculty_or_unit),
+      phone: String(r.phone),
+      email: r.email ? String(r.email) : undefined,
+      birthDate: String(r.birth_date),
+      gender: (r.gender ? String(r.gender) : '') as MemberRecord['gender'],
+      address: r.address ? String(r.address) : undefined,
+      emergencyContactName: r.emergency_contact_name ? String(r.emergency_contact_name) : undefined,
+      emergencyContactPhone: r.emergency_contact_phone ? String(r.emergency_contact_phone) : undefined,
+      registeredAt: String(r.registered_at),
+      accountStatus: r.account_status as MemberAccountStatus,
+      rfidUid: String(r.rfid_uid ?? ''),
+      cards: cardsByMember.get(id) ?? [],
+      membership: {
+        status: r.membership_status as MemberRecord['membership']['status'],
+        planId: String(r.membership_plan_id),
+        planName: String(r.membership_plan_name),
+        startsAt: String(r.membership_starts_at),
+        endsAt: String(r.membership_ends_at),
+      },
+      gymPresence: (r.gym_presence ? String(r.gym_presence) : 'outside') as 'inside' | 'outside',
+      openKey: r.open_key ? String(r.open_key) : null,
+      fineStatus: (r.fine_status ? String(r.fine_status) : 'none') as 'none' | 'unpaid',
+      membershipHistory: memHistByMember.get(id) ?? [],
+      visitHistory: visitsByMember.get(id) ?? [],
+      lockerHistory: assignmentsByMember.get(id) ?? [],
+      auditTrail: auditByMember.get(id) ?? [],
+      updatedAt: r.updated_at != null ? Number(r.updated_at) : undefined,
+      updatedBy: r.updated_by ? String(r.updated_by) : undefined,
+    };
+  });
+
+  const sessions: CheckInSession[] = sessionRows.map((r) => {
+    const memberId = String(r.member_id);
+    return {
+      sessionId: String(r.session_id),
+      event: r.event as CheckInSession['event'],
+      member: {
+        id: memberId,
+        name: String(r.member_name),
+        institutionalId: r.member_institutional_id ? String(r.member_institutional_id) : undefined,
+        photoUrl: r.member_photo_url ? String(r.member_photo_url) : undefined,
+      },
+      facilityId: String(r.facility_id),
+      facility: String(r.facility),
+      lockerNumber: r.locker_number != null ? Number(r.locker_number) : null,
+      checkedInAt: String(r.checked_in_at),
+      checkOutAt: r.check_out_at ? String(r.check_out_at) : null,
+      durationSeconds: r.duration_seconds != null ? Number(r.duration_seconds) : undefined,
+      status: r.status as SessionStatus,
+      closedBy: (r.closed_by ? String(r.closed_by) : null) as CheckInSession['closedBy'],
+      closedReason: r.closed_reason ? String(r.closed_reason) : undefined,
+      flaggedForReview: Boolean(r.flagged_for_review),
+      flagNote: r.flag_note ? String(r.flag_note) : undefined,
+      membership: {
+        status: r.membership_status as MemberRecord['membership']['status'],
+        endsAt: String(r.membership_ends_at),
+      },
+      deviceName: String(r.device_name),
+      recentVisits: (visitsByMember.get(memberId) ?? []).slice(0, 8),
+    };
+  });
+
+  const lockers: LockerRecord[] = lockerRows.map((r) => {
+    const keyNumber = Number(r.key_number);
+    return {
+      keyNumber,
+      code: String(r.code),
+      status: r.status as LockerStatus,
+      holderMemberId: r.holder_member_id ? String(r.holder_member_id) : null,
+      holderInstitutionalId: r.holder_institutional_id ? String(r.holder_institutional_id) : null,
+      holderName: r.holder_name ? String(r.holder_name) : null,
+      holderPhotoUrl: r.holder_photo_url ? String(r.holder_photo_url) : undefined,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      takenAt: r.taken_at ? String(r.taken_at) : null,
+      tapOutAt: r.tap_out_at ? String(r.tap_out_at) : null,
+      maintenanceReason: r.maintenance_reason ? String(r.maintenance_reason) : null,
+      history: assignmentsByKey.get(keyNumber) ?? [],
+    };
+  });
+
+  const fines: FineRecord[] = fineRows.map((r) => ({
+    id: String(r.id),
+    memberId: String(r.member_id),
+    memberName: String(r.member_name),
+    lockerCode: String(r.locker_code),
+    type: r.type as 'lost_key',
+    amount: Number(r.amount),
+    status: r.status as FineRecord['status'],
+    reason: r.reason ? String(r.reason) : null,
+    createdAt: String(r.created_at),
+    updatedAt: r.updated_at ? String(r.updated_at) : undefined,
+    updatedBy: r.updated_by ? String(r.updated_by) : undefined,
+  }));
+
+  const devices: RfidDevice[] = deviceRows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    location: String(r.location),
+    type: r.type as RfidDevice['type'],
+    status: r.status as RfidDevice['status'],
+    lastHeartbeat: String(r.last_heartbeat),
+    lastErrorCode: r.last_error_code ? String(r.last_error_code) : undefined,
+    scansToday: Number(r.scans_today),
+  }));
+
+  const packages: MembershipPackage[] = packageRows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    audience: String(r.audience),
+    eligibleCategories: JSON.parse(String(r.eligible_categories_json)),
+    duration: String(r.duration),
+    durationMonths: Number(r.duration_months),
+    priceAmount: Number(r.price_amount),
+    priceDisplay: String(r.price_display),
+    recommended: Boolean(r.recommended),
+    active: Boolean(r.active),
+    benefits: JSON.parse(String(r.benefits_json)),
+    ctaLabel: String(r.cta_label),
+  }));
+
+  const activityFeed: ActivityFeedItem[] = activityRows.map((r) => ({
+    id: String(r.id),
+    type: r.type as ActivityFeedItem['type'],
+    eventType: r.event_type as ActivityFeedItem['eventType'],
+    eventLabel: String(r.event_label),
+    needsAttention: Boolean(r.needs_attention),
+    memberName: String(r.member_name),
+    memberId: r.member_id ? String(r.member_id) : undefined,
+    facility: String(r.facility),
+    lockerCode: r.locker_code ? String(r.locker_code) : undefined,
+    keyNumber: r.key_number != null ? Number(r.key_number) : null,
+    reason: r.reason ? String(r.reason) : undefined,
+    actor: r.actor ? String(r.actor) : undefined,
+    deviceName: String(r.device_name),
+    errorCode: r.error_code ? String(r.error_code) : undefined,
+    timestamp: String(r.timestamp),
+  }));
+
+  const auditLogs: AuditLogEntry[] = auditRows.map((r) => ({
+    id: String(r.id),
+    timestamp: String(r.timestamp),
+    actor: String(r.actor),
+    action: String(r.action),
+    target: String(r.target),
+    detail: String(r.detail),
+  }));
+
+  const stats = computeAdminDashboardStats(members, sessions, lockers, nowMs);
+
+  return {
+    members,
+    sessions,
+    lockers,
+    fines,
+    devices,
+    packages,
+    activityFeed,
+    auditLogs,
+    stats,
+    lastUpdatedMs: nowMs,
   };
+}
 
-  return (
-    <div ref={publicSiteRef} className="public-site min-h-screen bg-[#111111] text-[#f5f5f7]">
-      <header className="public-nav absolute inset-x-0 top-0 z-40 px-[5%] pt-5">
-        <div className="public-nav-inner max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
-          <a
-            href="#home"
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] shrink-0"
-            aria-label="UB Sport Center Beranda"
-          >
-            <img
-              src="/ubsc.svg"
-              alt="UB Sport Center"
-              className="public-logo h-14 w-14 object-contain brightness-0 invert"
-            />
-          </a>
-
-          <nav
-            aria-label="Navigasi utama"
-            className="hidden lg:flex items-center gap-5 xl:gap-8 text-base font-normal text-white/80"
-          >
-            {NAV_LINKS.map((link) => (
-              <a
-                key={link.href}
-                href={link.href}
-                className="hover:text-[#f5f5f7] transition-colors whitespace-nowrap py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3]"
-              >
-                {link.label}
-              </a>
-            ))}
-          </nav>
-
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="hidden sm:inline-flex items-center gap-1.5 text-sm font-medium text-[#cccccc] hover:text-[#f5f5f7] transition-colors cursor-pointer whitespace-nowrap px-4 py-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3]"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Portal Staff</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label={mobileMenuOpen ? 'Tutup menu navigasi' : 'Buka menu navigasi'}
-              aria-expanded={mobileMenuOpen}
-              className="lg:hidden w-11 h-11 inline-flex items-center justify-center text-[#cccccc] hover:text-[#f5f5f7] hover:bg-[#333336] cursor-pointer"
-            >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile Drawer Menu */}
-        {mobileMenuOpen && (
-          <div className="public-mobile-menu lg:hidden border-t border-white/10 bg-[#111111] px-4 py-4 space-y-3">
-            <nav aria-label="Navigasi mobile" className="grid grid-cols-2 gap-1.5">
-              {NAV_LINKS.map((link) => (
-                <a
-                  key={link.href}
-                  href={link.href}
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="h-11 px-4 flex items-center text-sm font-medium text-white/85 hover:text-[#f5f5f7] hover:bg-[#333336]"
-                >
-                  {link.label}
-                </a>
-              ))}
-            </nav>
-            <div className="pt-2 border-t border-white/10">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenAdmin();
-                }}
-                className="w-full h-11 px-4 bg-[#0071e3] text-[#ffffff] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                <span>Login Staff</span>
-              </button>
-            </div>
-          </div>
-        )}
-      </header>
-
-      <main>
-        <section id="home" className="public-hero relative isolate flex min-h-screen items-stretch overflow-hidden text-white">
-          <img
-            src={heroImage}
-            alt=""
-            aria-hidden="true"
-            referrerPolicy="no-referrer"
-            className="public-hero-image absolute inset-0 h-full w-full object-cover grayscale contrast-110"
-          />
-          <div className="public-hero-overlay absolute inset-0" aria-hidden="true" />
-          <div className="public-hero-content relative z-10 mx-auto flex w-full max-w-6xl flex-col justify-center px-[5%] pb-10 pt-28">
-            <div className="max-w-[560px] space-y-6">
-              <p className="text-sm font-medium uppercase tracking-[0.16em] text-white/80">
-                Universitas Brawijaya · Malang
-              </p>
-              <h1 className="font-display text-4xl font-normal leading-[1.08] tracking-[-0.03em] text-balance sm:text-5xl lg:text-[72px]">
-                Pusat Olahraga Terpadu.
-              </h1>
-              <p className="max-w-xl text-base leading-relaxed text-white/85 sm:text-lg">
-                Gym, arena olahraga, dan ruang latihan untuk sivitas Universitas Brawijaya serta
-                masyarakat Malang.
-              </p>
-              <div className="flex flex-col gap-3 pt-3 sm:flex-row sm:items-center">
-                <button
-                  type="button"
-                  onClick={() => openRegistration()}
-                  className="public-primary-button inline-flex min-h-12 items-center justify-center gap-2 bg-white px-7 py-3 text-base font-medium text-[#111111] transition-colors hover:bg-white/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                >
-                  <span>Lihat Paket Membership</span>
-                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-                </button>
-                <a
-                  href="#fasilitas"
-                  className="inline-flex min-h-12 items-center justify-center gap-2 px-5 py-3 text-base font-medium text-white underline underline-offset-4 transition-opacity hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                >
-                  <span>Jelajahi fasilitas</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </a>
-              </div>
-            </div>
-
-            <div className="public-feature-strip mt-12 grid grid-cols-1 gap-6 border-t border-white/35 pt-5 sm:grid-cols-2 lg:ml-auto lg:mt-16 lg:w-[48%] lg:border-t-0 lg:pt-0">
-              <div className="space-y-1">
-                <div className="font-display text-2xl font-normal tabular-nums sm:text-3xl">
-                  {totalOccupied}/{totalCapacity}
-                </div>
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-white/75">
-                  Pengunjung aktif · {occupancyLabel}
-                </p>
-              </div>
-              <div className="space-y-1">
-                <div className="font-display text-2xl font-normal sm:text-3xl">{FACILITIES.length} zona</div>
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-white/75">
-                  Arena olahraga dan kebugaran
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 2. CARBON #111111 HIGHLIGHTS & METRICS (#about) */}
-        <section id="about" className="public-section public-section--dark scroll-mt-16 bg-[#111111] text-[#f5f5f7] py-20 lg:py-28">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-12">
-            <div className="space-y-3 max-w-3xl">
-              <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                Tentang UB Sport Center
-              </div>
-              <h2 className="font-display text-3xl sm:text-[44px] leading-[1.15] tracking-[-0.02em] font-semibold text-[#f5f5f7] text-balance">
-                Dari Fitness Centre Kampus Menjadi Kompleks Olahraga Terpadu.
-              </h2>
-            </div>
-
-            {/* Media on top, stats & copy cleanly below — zero overlapping text */}
-            <div className="rounded-[28px] overflow-hidden bg-[#000000] border border-white/[0.08]">
-              <img
-                src={FACILITIES[0].imageUrl}
-                alt="Zona latihan beban dan kebugaran UB Sport Center"
-                referrerPolicy="no-referrer"
-                className="w-full h-[240px] sm:h-[360px] object-cover object-center grayscale contrast-125 opacity-85"
-              />
-              <div className="p-6 sm:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-8 border-t border-white/[0.08]">
-                <p className="text-base sm:text-[17px] leading-[1.6] text-[#cccccc] max-w-xl">
-                  Berdiri sejak 2008 di kawasan Jl. Veteran Malang, UB Sport Center menghadirkan
-                  arena berstandar kompetisi dengan pemantauan kapasitas real-time dan alokasi
-                  loker otomatis.
-                </p>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 shrink-0 tabular-nums">
-                  {[
-                    { val: '81,5%', label: 'Kepuasan Anggota', highlight: true },
-                    { val: '122+', label: 'Staf & Pelatih', highlight: false },
-                    { val: '17+', label: 'Lapangan & Zona', highlight: false },
-                    { val: '231', label: 'Member Aktif', highlight: true },
-                  ].map((stat) => (
-                    <div key={stat.label}>
-                      <div
-                        className={`font-display text-2xl sm:text-3xl leading-[1.15] font-semibold ${
-                          stat.highlight ? 'text-[#00d959]' : 'text-[#f5f5f7]'
-                        }`}
-                      >
-                        {stat.val}
-                      </div>
-                      <div className="text-xs text-[#86868b] mt-1.5">{stat.label}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Unboxed Architectural Pillars separated by 1px Divider Gray hairlines */}
-            <div className="divide-y divide-[#6e6e73]/40 border-y border-[#6e6e73]/40">
-              {ABOUT_PILLARS.map((pillar) => (
-                <div
-                  key={pillar.number}
-                  className="py-6 flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-8"
-                >
-                  <span className="font-mono-tabular text-xs font-semibold text-[#00d959] shrink-0">
-                    {pillar.number}.
-                  </span>
-                  <div className="space-y-1.5">
-                    <h3 className="font-display text-[19px] leading-[1.25] font-semibold text-[#f5f5f7]">
-                      {pillar.title}
-                    </h3>
-                    <p className="text-[15px] leading-[1.55] text-[#86868b] max-w-2xl">
-                      {pillar.desc}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* 3. #000000 CLOSE-LOOK FACILITIES MODULE & ZONE GRID (#fasilitas) */}
-        <section id="fasilitas" className="public-section public-section--black scroll-mt-16 bg-[#000000] text-[#f5f5f7] py-20 lg:py-28">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-16">
-            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
-              <div className="space-y-2 max-w-2xl">
-                <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                  Layanan &amp; Fasilitas
-                </div>
-                <h2 className="font-display text-3xl sm:text-[44px] leading-[1.15] tracking-[-0.02em] font-semibold text-[#f5f5f7]">
-                  Enam Zona Arena.
-                </h2>
-              </div>
-              <p className="text-[15px] leading-[1.55] text-[#86868b] max-w-md">
-                Pilih zona di sebelah kiri untuk inspeksi kapasitas real-time dan spesifikasi teknis
-                setiap fasilitas.
-              </p>
-            </div>
-
-            {/* Close-Look Interactive Showcase */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-              <div className="lg:col-span-5 flex flex-col gap-2.5" role="tablist" aria-label="Pilih zona fasilitas">
-                {FACILITIES.map((facility) => {
-                  const selected = closeLookFacility.id === facility.id;
-                  const occupied = facilityCounts[facility.id] ?? 0;
-                  return (
-                    <button
-                      key={facility.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => setCloseLookId(facility.id)}
-                      className={`w-full px-5 py-3.5 rounded-[36px] text-left flex items-center justify-between gap-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] ${
-                        selected
-                          ? 'bg-[#f5f5f7] text-[#1d1d1f]'
-                          : 'bg-[rgba(66,66,69,0.72)] text-white/85 hover:bg-[#333336] hover:text-[#f5f5f7]'
-                      }`}
-                    >
-                      <span className="text-sm font-semibold truncate">{facility.name}</span>
-                      <span
-                        className={`font-mono-tabular text-xs font-semibold shrink-0 ${
-                          selected ? 'text-[#0066cc]' : 'text-[#00d959]'
-                        }`}
-                      >
-                        {occupied}/{facility.capacity}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="lg:col-span-7">
-                <div className="rounded-[28px] overflow-hidden bg-[#111111] border border-white/[0.08]">
-                  <div className="bg-[#000000]">
-                    {closeLookFacility.imageUrl && (
-                      <img
-                        src={closeLookFacility.imageUrl}
-                        alt={closeLookFacility.name}
-                        referrerPolicy="no-referrer"
-                        className="w-full aspect-[16/10] object-cover object-center contrast-[1.06]"
-                      />
-                    )}
-                  </div>
-
-                  {/* Clean details below image — zero overlay collision */}
-                  <div className="p-6 sm:p-7 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="space-y-1 min-w-0">
-                        <div className="font-mono-tabular text-xs text-[#86868b]">
-                          ZONA {closeLookFacility.code} · {closeLookFacility.hoursSummary}
-                        </div>
-                        <h3 className="font-display text-2xl leading-[1.2] font-semibold text-[#f5f5f7]">
-                          {closeLookFacility.name}
-                        </h3>
-                      </div>
-                      <div className="text-left sm:text-right shrink-0">
-                        <div className="font-display text-2xl font-semibold text-[#00d959] tabular-nums">
-                          {closeLookOccupied}/{closeLookFacility.capacity}
-                        </div>
-                        <div className="text-[11px] text-[#86868b]">Kapasitas terisi</div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-3 border-t border-white/[0.08]">
-                      <p className="text-sm text-[#cccccc] leading-relaxed max-w-md">
-                        {closeLookFacility.shortDesc}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedFacility(closeLookFacility)}
-                        className="text-sm font-semibold text-[#2997ff] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] rounded-[10px]"
-                      >
-                        <span>Detail Fasilitas</span>
-                        <ArrowUpRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Complete 6-Zone Black Product Media Tiles */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-              {FACILITIES.map((facility) => {
-                const currentOccupied = facilityCounts[facility.id] ?? 0;
-                const level = getOccupancyLevel(currentOccupied, facility.capacity);
-                return (
-                  <article
-                    key={facility.id}
-                    className="group flex flex-col justify-between bg-[#111111] rounded-[28px] overflow-hidden p-4 transition-colors border border-white/[0.08] hover:border-[#6e6e73]/60"
-                  >
-                    <div className="relative rounded-[20px] overflow-hidden bg-[#000000]">
-                      {facility.imageUrl && (
-                        <img
-                          src={facility.imageUrl}
-                          alt={facility.name}
-                          referrerPolicy="no-referrer"
-                          className="w-full aspect-[4/3] object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                        />
-                      )}
-                    </div>
-
-                    <div className="pt-4 px-1.5 pb-1 flex-1 flex flex-col justify-between gap-4">
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2 text-xs font-mono-tabular">
-                          <span className="text-[#86868b] truncate">
-                            {facility.code} · {facility.hoursSummary}
-                          </span>
-                          <span
-                            className={`font-semibold shrink-0 ${
-                              level === 'full' || level === 'medium'
-                                ? 'text-[#ff791b]'
-                                : 'text-[#00d959]'
-                            }`}
-                          >
-                            {currentOccupied}/{facility.capacity} terisi
-                          </span>
-                        </div>
-                        <h3 className="font-display text-[19px] leading-[1.25] font-semibold text-[#f5f5f7]">
-                          {facility.name}
-                        </h3>
-                        <p className="text-sm text-[#86868b] leading-relaxed">
-                          {facility.shortDesc}
-                        </p>
-                      </div>
-
-                      <div className="pt-3 border-t border-white/[0.08] flex items-center justify-between gap-2">
-                        <span className="text-xs text-[#86868b]">
-                          Kapasitas {facility.capacity} orang
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFacility(facility)}
-                          className="text-sm font-semibold text-[#2997ff] hover:underline inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] rounded-[10px]"
-                        >
-                          <span>Detail Fasilitas</span>
-                          <ArrowUpRight className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-
-            {/* Weekly Operating Hours */}
-            <div className="pt-10 border-t border-[#6e6e73]/40 space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                    Jam Operasional Mingguan
-                  </div>
-                  <h3 className="font-display text-2xl sm:text-[28px] leading-[1.2] font-semibold text-[#f5f5f7]">
-                    Jadwal Buka Reguler &amp; Catatan Harian
-                  </h3>
-                </div>
-                <p className="text-xs text-[#86868b]">
-                  Hari ini disorot otomatis · Semua waktu dalam WIB
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
-                {OPERATING_HOURS.map((hour) => {
-                  const isToday = new Date().getDay() === hour.dayIndex;
-                  return (
-                    <div
-                      key={hour.dayName}
-                      className={`rounded-[20px] p-4 border flex flex-col justify-between gap-3 ${
-                        isToday
-                          ? 'bg-[#111111] border-[#00d959]/60 text-[#f5f5f7]'
-                          : 'bg-[#111111] border-white/[0.08] text-[#f5f5f7]'
-                      }`}
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-display font-semibold text-sm">{hour.dayName}</span>
-                          {isToday && (
-                            <span className="px-2 py-0.5 rounded-[5px] bg-[#311400] text-[10px] font-semibold uppercase tracking-wide text-[#ff791b] shrink-0">
-                              Hari Ini
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className={`font-mono-tabular text-xs font-semibold ${
-                            isToday ? 'text-[#00d959]' : 'text-[#cccccc]'
-                          }`}
-                        >
-                          {hour.openTime} – {hour.closeTime}
-                        </div>
-                      </div>
-                      <p className="text-[11px] leading-relaxed text-[#86868b]">
-                        {hour.notes}
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 4. CARBON #111111 MEMBERSHIP PACKAGES (#membership) */}
-        <section id="membership" className="public-section public-section--dark scroll-mt-16 py-20 lg:py-28 bg-[#111111] text-[#f5f5f7]">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-12">
-            <div className="space-y-2 max-w-2xl">
-              <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                Paket Keanggotaan
-              </div>
-              <h2 className="font-display text-3xl sm:text-[44px] leading-[1.15] tracking-[-0.02em] font-semibold text-[#f5f5f7] text-balance">
-                Pilih Paket Membership Sesuai Kebutuhan Anda.
-              </h2>
-              <p className="text-base sm:text-[17px] leading-[1.55] text-[#86868b]">
-                Seluruh paket sudah termasuk integrasi kartu RFID untuk akses masuk instan di kiosk.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
-              {activePublicPackages.map((pkg) => (
-                <div
-                  key={pkg.id}
-                  className={`rounded-[28px] p-7 flex flex-col justify-between bg-[#000000] border ${
-                    pkg.recommended ? 'border-[#0071e3]' : 'border-[#333336]'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="font-display text-[19px] leading-[1.25] font-semibold text-[#f5f5f7]">
-                        {pkg.name}
-                      </h3>
-                      {pkg.recommended && (
-                        <span className="px-2.5 py-0.5 rounded-[5px] bg-[#311400] text-[#ff791b] text-xs font-semibold whitespace-nowrap shrink-0">
-                          Direkomendasikan
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-sm mt-2 leading-relaxed text-[#86868b]">
-                      {pkg.audience}
-                    </p>
-
-                    <div className="mt-6 pb-6 border-b border-[#6e6e73]/35">
-                      <div className="font-display text-3xl sm:text-4xl leading-[1.1] font-semibold text-[#f5f5f7] tabular-nums">
-                        {pkg.priceDisplay}
-                      </div>
-                      <div className="text-xs mt-2 text-[#86868b]">
-                        Durasi: {pkg.duration}
-                      </div>
-                    </div>
-
-                    <ul className="mt-6 space-y-3 text-sm">
-                      {pkg.benefits.map((benefit) => (
-                        <li key={benefit} className="flex items-start gap-2.5">
-                          <Check
-                            className={`w-4 h-4 mt-0.5 shrink-0 ${
-                              pkg.recommended ? 'text-[#00d959]' : 'text-[#cccccc]'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span className="text-[#cccccc] leading-relaxed">{benefit}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <div className="mt-8">
-                    <button
-                      type="button"
-                      onClick={() => openRegistration(pkg)}
-                      className={`w-full h-11 rounded-[980px] font-semibold text-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] ${
-                        pkg.recommended
-                          ? 'bg-[#0071e3] text-[#ffffff] hover:bg-[#0077ed]'
-                          : 'bg-[#333336] text-[#f5f5f7] hover:bg-[#424245]'
-                      }`}
-                    >
-                      {pkg.ctaLabel}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* 5. #000000 BLACK MEDIA STAGE GALLERY (#galeri) */}
-        <section id="galeri" className="public-section public-section--black scroll-mt-16 py-20 lg:py-28 bg-[#000000] text-[#f5f5f7]">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-10">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                  Galeri Aktivitas
-                </div>
-                <h2 className="font-display text-3xl leading-[1.18] font-semibold text-[#f5f5f7]">
-                  Suasana Arena &amp; Agenda Kampus
-                </h2>
-              </div>
-
-              <div
-                role="tablist"
-                aria-label="Filter kategori galeri"
-                className="inline-flex flex-wrap items-center gap-2 self-start"
-              >
-                {(['Semua', 'Fasilitas', 'Event', 'Komunitas'] as const).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    role="tab"
-                    aria-selected={galleryFilter === cat}
-                    onClick={() => setGalleryFilter(cat)}
-                    className={`px-4 py-2 rounded-[36px] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                      galleryFilter === cat
-                        ? 'bg-[#f5f5f7] text-[#1d1d1f]'
-                        : 'bg-[rgba(66,66,69,0.72)] text-white/85 hover:bg-[#333336] hover:text-[#f5f5f7]'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredGallery.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setLightboxItem(item)}
-                  className="group flex flex-col w-full text-left rounded-[28px] overflow-hidden bg-[#111111] border border-white/[0.08] hover:border-[#6e6e73]/60 p-3.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3]"
-                >
-                  <div className="relative rounded-[20px] overflow-hidden bg-[#000000]">
-                    <img
-                      src={item.imageUrl}
-                      alt={item.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full aspect-[4/3] object-cover grayscale-[20%] contrast-[1.06] transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  </div>
-                  <div className="pt-4 px-1.5 pb-1 space-y-1">
-                    <div className="text-xs text-[#86868b]">
-                      {item.category} · {item.date}
-                    </div>
-                    <div className="font-display text-[17px] leading-[1.3] font-semibold text-[#f5f5f7]">
-                      {item.title}
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* 6. CARBON #111111 FEATURE ACCORDION FAQ (#faq) */}
-        <section id="faq" className="public-section public-section--dark scroll-mt-16 py-20 lg:py-28 bg-[#111111] text-[#f5f5f7]">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-start">
-              <div className="lg:col-span-4 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#86868b]">
-                  Pertanyaan Umum
-                </div>
-                <h2 className="font-display text-3xl leading-[1.18] font-semibold text-[#f5f5f7] text-balance">
-                  Informasi Layanan &amp; Kartu RFID
-                </h2>
-                <p className="text-sm text-[#86868b] leading-relaxed">
-                  Jawaban cepat mengenai aktivasi keanggotaan, penggunaan kartu RFID di kiosk, dan
-                  ketentuan kunjungan arena.
-                </p>
-              </div>
-
-              <div className="lg:col-span-8 space-y-3">
-                {FAQ_ITEMS.map((item) => {
-                  const isOpen = openFaqId === item.id;
-                  const buttonId = `faq-btn-${item.id}`;
-                  const panelId = `faq-panel-${item.id}`;
-                  return (
-                    <div
-                      key={item.id}
-                      className={`rounded-[28px] transition-colors ${
-                        isOpen ? 'bg-[#424245]' : 'bg-[#333336] hover:bg-[#3c3c40]'
-                      }`}
-                    >
-                      <h3>
-                        <button
-                          id={buttonId}
-                          type="button"
-                          aria-expanded={isOpen}
-                          aria-controls={panelId}
-                          onClick={() => setOpenFaqId(isOpen ? '' : item.id)}
-                          className="w-full px-5 sm:px-6 py-4 text-left flex items-start sm:items-center gap-3.5 text-white/90 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3] rounded-[28px]"
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`w-7 h-7 rounded-full border border-white/25 inline-flex items-center justify-center shrink-0 mt-0.5 sm:mt-0 transition-transform duration-200 ${
-                              isOpen ? 'rotate-45 bg-white/10 text-[#f5f5f7]' : 'text-white/80'
-                            }`}
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </span>
-                          <span className="min-w-0 flex-1 font-semibold text-[15px] sm:text-base leading-snug text-[#f5f5f7]">
-                            {item.question}
-                          </span>
-                        </button>
-                      </h3>
-                      {isOpen && (
-                        <div
-                          id={panelId}
-                          role="region"
-                          aria-labelledby={buttonId}
-                          className="px-5 sm:px-6 pb-5 sm:pl-[66px] text-sm text-[#cccccc] leading-relaxed"
-                        >
-                          {item.answer}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 7. LATE-PAGE CONTRAST BREAK — Polar White #f5f5f7 + White #ffffff Information Tiles (#kontak) */}
-        <section id="kontak" className="public-section public-section--black scroll-mt-16 py-20 lg:py-28 bg-[#000000] text-[#f5f5f7]">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-10">
-            <div className="space-y-2 max-w-2xl">
-              <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[#6e6e73]">
-                Kontak &amp; Lokasi
-              </div>
-              <h2 className="font-display text-3xl sm:text-[44px] leading-[1.15] tracking-[-0.02em] font-semibold text-[#1d1d1f]">
-                Kunjungi Kampus Universitas Brawijaya.
-              </h2>
-              <p className="text-base sm:text-[17px] leading-[1.55] text-[#6e6e73]">
-                Terletak strategis di kawasan Jalan Veteran, Kota Malang dengan akses gerbang
-                kendaraan dan parkir khusus anggota Sport Center.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-              <div className="lg:col-span-5 bg-[#ffffff] rounded-[28px] p-6 sm:p-8 flex flex-col justify-between gap-8">
-                <div className="space-y-5 text-sm text-[#1d1d1f]">
-                  <div className="flex items-start gap-3.5">
-                    <div className="w-9 h-9 rounded-full bg-[#f5f5f7] text-[#1d1d1f] flex items-center justify-center shrink-0">
-                      <MapPin className="w-4 h-4" aria-hidden="true" />
-                    </div>
-                    <div>
-                      <div className="font-semibold text-[#f5f5f7]">Lokasi</div>
-                      <div className="text-[#86868b] mt-0.5 leading-relaxed">
-                        Jl. Veteran, Ketawanggede, Kota Malang
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-3.5">
-                    <div className="w-9 h-9 rounded-full bg-[#f5f5f7] text-[#1d1d1f] flex items-center justify-center shrink-0">
-                      <Mail className="w-4 h-4" aria-hidden="true" />
-                    </div>
-                    <div>
-                      <div className="font-semibold text-[#f5f5f7]">Email Resmi</div>
-                      <a
-                        href="mailto:sportcenter@ub.ac.id"
-                        className="text-[#f5f5f7] hover:underline inline-block mt-0.5"
-                      >
-                        sportcenter@ub.ac.id
-                      </a>
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-3.5">
-                    <div className="w-9 h-9 rounded-full bg-[#f5f5f7] text-[#1d1d1f] flex items-center justify-center shrink-0">
-                      <Clock className="w-4 h-4" aria-hidden="true" />
-                    </div>
-                    <div>
-                      <div className="font-semibold text-[#f5f5f7]">Meja Informasi</div>
-                      <div className="text-[#86868b] mt-0.5">Setiap hari pukul 06:00 – 21:00 WIB</div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pt-2 flex flex-wrap items-center gap-4">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onNotify(
-                        'Silakan hubungi Meja Informasi UB Sport Center melalui WhatsApp.',
-                        'info'
-                      )
-                    }
-                    className="bg-[#0071e3] hover:bg-[#0077ed] text-[#ffffff] font-semibold text-sm rounded-[980px] px-5 py-2.5 inline-flex items-center gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3]"
-                  >
-                    <MessageCircle className="w-4 h-4" />
-                    <span>Hubungi via WhatsApp</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="lg:col-span-7 bg-[#111111] rounded-[28px] p-4 flex flex-col">
-                <div className="flex-1 min-h-[360px] rounded-[20px] bg-[#f5f5f7] p-6 flex flex-col justify-between gap-6 relative overflow-hidden">
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 600 340"
-                    className="absolute inset-0 w-full h-full object-cover opacity-35"
-                  >
-                    <path d="M0 90 H600 M0 190 H600 M0 280 H600" stroke="#333333" strokeWidth="2" />
-                    <path d="M120 0 V340 M290 0 V340 M470 0 V340" stroke="#333333" strokeWidth="2" />
-                    <path d="M0 205 Q280 175 600 220" stroke="#777777" strokeWidth="6" fill="none" />
-                    <path d="M295 0 L310 340" stroke="#777777" strokeWidth="5" fill="none" />
-                    <rect
-                      x="315"
-                      y="105"
-                      width="140"
-                      height="75"
-                      rx="0"
-                      fill="#ffffff"
-                      fillOpacity="0.08"
-                      stroke="#777777"
-                      strokeWidth="2"
-                    />
-                    <circle cx="385" cy="142" r="10" fill="#ffffff" />
-                    <circle cx="385" cy="142" r="22" fill="#ffffff" fillOpacity="0.18" />
-                  </svg>
-
-                  <div className="relative z-10 flex items-center justify-between gap-4">
-                    <div className="bg-[#111111] border border-white/20 rounded-[18px] px-4 py-2.5">
-                      <div className="text-xs font-semibold text-[#f5f5f7]">
-                        Kawasan Kampus UB
-                      </div>
-                      <div className="text-xs text-[#86868b] mt-0.5">
-                        Jl. Veteran · Malang
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="relative z-10 bg-[#111111] border border-white/20 rounded-[20px] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <div className="font-display font-semibold text-[#f5f5f7]">
-                        Gedung UB Sport Center (Area Barat)
-                      </div>
-                      <div className="text-xs text-[#86868b] mt-0.5">
-                        Akses terdekat melalui Gerbang Jl. Veteran · Parkir Mobil &amp; Motor
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onNotify('Petunjuk arah menuju Gerbang Jl. Veteran UB disiapkan.', 'info')
-                      }
-                      className="px-4 py-2 border border-white/50 bg-transparent text-white hover:bg-white/10 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
-                    >
-                      <span>Petunjuk Arah</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      {/* POLAR WHITE #f5f5f7 FOOTER BAND */}
-      <footer className="public-footer bg-[#000000] text-[#f5f5f7] border-t border-white/20">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-12">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-8 pb-10 border-b border-white/20">
-            <div className="md:col-span-5 space-y-3">
-              <UbLogoMark inverted />
-              <p className="text-xs text-[#6e6e73] max-w-sm leading-relaxed">
-                Pusat olahraga resmi Universitas Brawijaya. Menggabungkan fasilitas berstandar
-                kompetisi dan sistem layanan berbasis RFID.
-              </p>
-            </div>
-            <div className="md:col-span-4">
-              <div className="text-xs font-semibold text-[#1d1d1f] mb-3">
-                Navigasi Cepat
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs text-[#6e6e73]">
-                {NAV_LINKS.map((l) => (
-                  <a key={l.href} href={l.href} className="hover:text-[#1d1d1f] transition-colors">
-                    {l.label}
-                  </a>
-                ))}
-              </div>
-            </div>
-            <div className="md:col-span-3 space-y-3">
-              <div className="text-xs font-semibold text-[#1d1d1f]">
-                Akses Staf
-              </div>
-              <div className="flex flex-col items-start gap-2 text-xs text-[#0066cc]">
-                <button
-                  type="button"
-                  onClick={onOpenAdmin}
-                  className="hover:underline transition-colors cursor-pointer"
-                >
-                  Login Portal Staff &amp; Admin
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#86868b]">
-            <div>© 2026 UB Sport Center · Universitas Brawijaya. Seluruh hak cipta dilindungi.</div>
-            <div className="flex items-center gap-4 text-[#6e6e73]">
-              <a
-                href="#kontak"
-                aria-label="Instagram UB Sport Center"
-                className="hover:text-[#1d1d1f] transition-colors"
-              >
-                <Instagram className="w-4 h-4" />
-              </a>
-              <a
-                href="#kontak"
-                aria-label="YouTube UB Sport Center"
-                className="hover:text-[#1d1d1f] transition-colors"
-              >
-                <Youtube className="w-4 h-4" />
-              </a>
-            </div>
-          </div>
-        </div>
-      </footer>
-
-      {/* FACILITY DETAIL MODAL */}
-      <Modal
-        open={Boolean(selectedFacility)}
-        onClose={() => setSelectedFacility(null)}
-        title={selectedFacility?.name ?? ''}
-        maxWidth="max-w-xl"
-      >
-        {selectedFacility && (
-          <div className="space-y-4">
-            {selectedFacility.imageUrl && (
-              <img
-                src={selectedFacility.imageUrl}
-                alt={selectedFacility.name}
-                referrerPolicy="no-referrer"
-                className="w-full aspect-[16/10] object-cover rounded-[20px] border border-[#333336]"
-              />
-            )}
-            <div className="flex items-center justify-between text-sm text-[#86868b]">
-              <span>Jam Operasional: {selectedFacility.hoursSummary}</span>
-              <span className="font-mono-tabular font-semibold text-[#00d959]">
-                {facilityCounts[selectedFacility.id] ?? 0}/{selectedFacility.capacity} terisi saat
-                ini
-              </span>
-            </div>
-            <p className="text-sm text-[#cccccc] leading-relaxed">{selectedFacility.description}</p>
-            <div>
-              <div className="text-xs font-semibold text-[#86868b] mb-2">
-                Spesifikasi Unggulan
-              </div>
-              <ul className="space-y-1.5 text-sm text-[#f5f5f7]">
-                {selectedFacility.highlights.map((h) => (
-                  <li key={h} className="flex items-center gap-2">
-                    <Check className="w-4 h-4 text-[#00d959]" />
-                    <span>{h}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="pt-2 flex justify-end gap-3">
-              <Button variant="secondary" onClick={() => setSelectedFacility(null)}>
-                Tutup
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setSelectedFacility(null);
-                  openRegistration();
-                }}
-              >
-                Daftar Membership
-              </Button>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      {/* GALLERY LIGHTBOX MODAL */}
-      <Modal
-        open={Boolean(lightboxItem)}
-        onClose={() => setLightboxItem(null)}
-        title={lightboxItem?.title ?? 'Galeri'}
-        maxWidth="max-w-3xl"
-      >
-        {lightboxItem && (
-          <div className="space-y-4">
-            <img
-              src={lightboxItem.imageUrl}
-              alt={lightboxItem.title}
-              referrerPolicy="no-referrer"
-              className="w-full max-h-[60vh] object-cover rounded-[20px]"
-            />
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <div className="text-xs text-[#86868b]">
-                  {lightboxItem.category} · {lightboxItem.date}
-                </div>
-                <p className="text-sm text-[#cccccc] mt-1">{lightboxItem.caption}</p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  aria-label="Foto sebelumnya"
-                  onClick={() => {
-                    const idx = filteredGallery.findIndex((g) => g.id === lightboxItem.id);
-                    setLightboxItem(
-                      filteredGallery[(idx - 1 + filteredGallery.length) % filteredGallery.length]
-                    );
-                  }}
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  aria-label="Foto berikutnya"
-                  onClick={() => {
-                    const idx = filteredGallery.findIndex((g) => g.id === lightboxItem.id);
-                    setLightboxItem(filteredGallery[(idx + 1) % filteredGallery.length]);
-                  }}
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      {/* PUBLIC REGISTRATION INFO MODAL */}
-      <Modal
-        open={registerModalOpen}
-        onClose={() => setRegisterModalOpen(false)}
-        title="Informasi Pendaftaran Membership"
-        maxWidth="max-w-2xl"
-      >
-        <div className="space-y-5">
-          {(() => {
-            const chosenPkg =
-              activePublicPackages.find((p) => p.name === regForm.category) ??
-              activePublicPackages[0];
-            if (!chosenPkg) return null;
-            return (
-              <div className="p-4 rounded-[20px] bg-[#000000] border border-[#0071e3]/50 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-semibold text-[#4ea1ff]">
-                    Paket Dipilih
-                  </div>
-                  <div className="font-display font-semibold text-lg text-[#f5f5f7]">
-                    {chosenPkg.name}
-                  </div>
-                  <div className="text-xs text-[#86868b]">{chosenPkg.audience}</div>
-                </div>
-                <div className="text-right">
-                  <div className="font-display text-xl font-semibold text-[#f5f5f7] tabular-nums">
-                    {chosenPkg.priceDisplay}
-                  </div>
-                  <div className="text-xs text-[#86868b]">Durasi {chosenPkg.duration}</div>
-                </div>
-              </div>
-            );
-          })()}
-
-          <div className="p-4 rounded-[20px] border border-[#333336] bg-[#000000] space-y-2.5 text-xs text-[#cccccc]">
-            <div className="font-semibold text-sm text-[#f5f5f7]">
-              Cara Aktivasi Keanggotaan &amp; Kartu RFID
-            </div>
-            <ol className="space-y-1.5 list-decimal pl-4 leading-relaxed text-[#86868b]">
-              <li>
-                <strong className="text-[#f5f5f7]">Siapkan kartu identitas:</strong> KTM aktif (Mahasiswa UB), NIP/NIDN
-                (Dosen/Tendik), atau KTP/NIK (Umum).
-              </li>
-              <li>
-                <strong className="text-[#f5f5f7]">Kunjungi Meja Informasi UB Sport Center:</strong> kawasan Jl. Veteran,
-                Malang (buka setiap hari pukul 06:00 – 21:00 WIB) untuk verifikasi data dan foto
-                profil.
-              </li>
-              <li>
-                <strong className="text-[#f5f5f7]">Pembayaran &amp; Tautkan RFID:</strong> Staf front-desk memproses
-                pembayaran (QRIS UB / Transfer / Tunai) dan langsung menautkan kartu RFID Anda.
-              </li>
-            </ol>
-          </div>
-
-          {regSubmitted ? (
-            <div className="space-y-4 py-4 px-5 rounded-[20px] border border-[#00d959]/40 bg-[#000000]">
-              <Badge tone="active">Pra-Pendaftaran Tercatat</Badge>
-              <h3 className="font-display text-lg font-semibold text-[#f5f5f7]">
-                Terima kasih, {regForm.fullName}
-              </h3>
-              <p className="text-sm text-[#cccccc] leading-relaxed">
-                Informasi minat paket <strong className="text-[#f5f5f7]">{regForm.category}</strong> Anda telah dicatat pada{' '}
-                {formatIndoDate('2026-11-28')}. Silakan bawa identitas asli (KTM/NIP/KTP) ke Meja
-                Informasi UB Sport Center untuk menyelesaikan pendaftaran &amp; penerbitan kartu
-                RFID.
-              </p>
-              <div className="pt-1 flex justify-end">
-                <Button variant="primary" onClick={() => setRegisterModalOpen(false)}>
-                  Selesai
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <form onSubmit={handleRegistrationSubmit} className="space-y-3.5" noValidate>
-              <div className="text-xs font-semibold text-[#86868b]">
-                Formulir Konfirmasi Kedatangan (Opsional)
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Input
-                  label="Nama Lengkap"
-                  placeholder="Contoh: Nadia Kusuma Putri"
-                  value={regForm.fullName}
-                  onChange={(e) => setRegForm({ ...regForm, fullName: e.target.value })}
-                  error={regErrors.fullName}
-                  required
-                />
-                <Input
-                  label="Nomor WhatsApp"
-                  placeholder="081234567890"
-                  value={regForm.phone}
-                  onChange={(e) => setRegForm({ ...regForm, phone: e.target.value })}
-                  error={regErrors.phone}
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Input
-                  label="Email Aktif"
-                  type="email"
-                  placeholder="nama@student.ub.ac.id"
-                  value={regForm.email}
-                  onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
-                  error={regErrors.email}
-                  required
-                />
-                <Select
-                  label="Pilihan Paket"
-                  value={regForm.category}
-                  onChange={(e) => setRegForm({ ...regForm, category: e.target.value })}
-                  options={activePublicPackages.map((p) => ({
-                    value: p.name,
-                    label: `${p.name} — ${p.priceDisplay}`,
-                  }))}
-                />
-              </div>
-              <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() =>
-                    onNotify(
-                      'Silakan hubungi Meja Informasi UB Sport Center melalui WhatsApp.',
-                      'info'
-                    )
-                  }
-                >
-                  <MessageCircle className="w-4 h-4 text-[#00d959]" />
-                  <span>Tanya via WhatsApp</span>
-                </Button>
-                <div className="flex items-center gap-2">
-                  <Button variant="secondary" onClick={() => setRegisterModalOpen(false)}>
-                    Tutup
-                  </Button>
-                  <Button type="submit" variant="primary">
-                    Kirim Konfirmasi Kedatangan
-                  </Button>
-                </div>
-              </div>
-            </form>
-          )}
-        </div>
-      </Modal>
-    </div>
+function insertActivityRow(
+  db: DatabaseSync,
+  item: ActivityFeedItem,
+  createdMs: number
+): void {
+  db.prepare(`
+    INSERT INTO activity_logs (
+      id, type, event_type, event_label, needs_attention, member_name,
+      member_id, facility, locker_code, key_number, reason, actor,
+      device_name, error_code, timestamp, created_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    item.id,
+    item.type,
+    item.eventType,
+    item.eventLabel,
+    item.needsAttention ? 1 : 0,
+    item.memberName,
+    item.memberId ?? null,
+    item.facility,
+    item.lockerCode ?? null,
+    item.keyNumber ?? null,
+    item.reason ?? null,
+    item.actor ?? null,
+    item.deviceName,
+    item.errorCode ?? null,
+    item.timestamp,
+    createdMs
   );
 }
+
+function insertAuditRow(
+  db: DatabaseSync,
+  actor: string,
+  action: string,
+  target: string,
+  detail: string,
+  nowMs: number
+): void {
+  db.prepare(`
+    INSERT INTO audit_logs (id, timestamp, actor, action, target, detail, created_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(makeId('aud', nowMs), formatWibTime(nowMs), actor, action, target, detail, nowMs);
+}
+
+function insertMemberAuditRow(
+  db: DatabaseSync,
+  memberId: string,
+  actor: string,
+  action: string,
+  detail: string,
+  nowMs: number
+): void {
+  db.prepare(`
+    INSERT INTO member_audit_trail (id, member_id, timestamp, actor, action, detail, created_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(makeId('ma', nowMs), memberId, formatWibTime(nowMs), actor, action, detail, nowMs);
+}
+
+export interface KioskTapOutcome {
+  kioskState: KioskState;
+  payload: KioskPayload;
+  state: FullAppState;
+}
+
+export function processKioskTap(
+  db: DatabaseSync,
+  input: {
+    uid: string;
+    deviceId?: string;
+    deviceName?: string;
+    facilityId?: string;
+    facilityName?: string;
+    ignoreDebounce?: boolean;
+    nowMs?: number;
+  }
+): KioskTapOutcome {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const normalizedUid = input.uid.trim().toUpperCase();
+  const facilityId = input.facilityId ?? 'gym';
+  const facilityName = input.facilityName ?? 'Gym & Fitness Center';
+  const deviceName = input.deviceName ?? 'Perangkat RFID Pintu Masuk Gym';
+
+  return withTransaction(db, () => {
+    const device = db
+      .prepare("SELECT * FROM devices WHERE id = ? OR type = 'Gym Entrance' LIMIT 1")
+      .get(input.deviceId ?? 'dev-1') as Record<string, unknown> | undefined;
+
+    if (device && device.status !== 'online') {
+      return {
+        kioskState: 'offline' as KioskState,
+        payload: {
+          reasonTitle: 'Perangkat RFID Pintu Masuk sedang offline atau dinonaktifkan.',
+          reasonAction: 'Hubungi admin untuk mengaktifkan reader atau periksa koneksi.',
+        },
+        state: getFullState(db, nowMs),
+      };
+    }
+
+    const debRow =
+      !input.ignoreDebounce && normalizedUid
+        ? (db
+            .prepare('SELECT last_tap_ms FROM tap_debounce WHERE uid = ?')
+            .get(normalizedUid) as { last_tap_ms: number } | undefined)
+        : undefined;
+
+    const currentState = getFullState(db, nowMs);
+    const evaluation = evaluateGymTap({
+      uid: normalizedUid,
+      members: currentState.members,
+      sessions: currentState.sessions,
+      lockers: currentState.lockers,
+      fines: currentState.fines,
+      nowMs,
+      lastTapByUidMs:
+        !input.ignoreDebounce && debRow && normalizedUid
+          ? { [normalizedUid]: debRow.last_tap_ms }
+          : undefined,
+    });
+
+    if (evaluation.status === 'ignored_duplicate') {
+      return {
+        kioskState: 'ignored_duplicate' as KioskState,
+        payload: {
+          reasonTitle: evaluation.reasonTitle ?? 'Sudah diproses.',
+          reasonAction:
+            evaluation.reasonAction ??
+            'Kartu Anda baru saja terbaca dalam 10 detik terakhir.',
+        },
+        state: currentState,
+      };
+    }
+
+    if (evaluation.status === 'already_checked_in' && evaluation.member && evaluation.openSession) {
+      const member = evaluation.member;
+      const keyNum = evaluation.openKeyNumber ?? null;
+      const keyCode = evaluation.openKey ?? (keyNum ? formatLockerCode(keyNum) : null);
+      return {
+        kioskState: 'already_checked_in' as KioskState,
+        payload: {
+          direction: 'tap_in',
+          memberName: member.name,
+          memberFirstName: getFirstName(member.name),
+          memberId: member.id,
+          memberInstitutionalId: member.institutionalId,
+          memberCategory: member.category,
+          photoUrl: member.photoUrl,
+          checkedInAtLabel: formatWibTime(evaluation.openSession.checkedInAt),
+          assignedKeyNumber: keyNum,
+          assignedLockerCode: keyCode,
+          openKey: keyCode,
+          openKeyNumber: keyNum,
+          elapsedSeconds: evaluation.elapsedSeconds,
+          secondsUntilTapOut: evaluation.secondsUntilTapOut,
+          membershipStatusLabel:
+            member.membership.status === 'active'
+              ? `Aktif s/d ${formatIndoDate(member.membership.endsAt)}`
+              : member.membership.status,
+          membershipEndsAtLabel: formatIndoDate(member.membership.endsAt),
+          facility: evaluation.openSession.facility,
+          reasonTitle: evaluation.reasonTitle,
+          reasonAction: evaluation.reasonAction,
+        },
+        state: currentState,
+      };
+    }
+
+    if (normalizedUid) {
+      db.prepare(`
+        INSERT INTO tap_debounce (uid, last_tap_ms) VALUES (?, ?)
+        ON CONFLICT(uid) DO UPDATE SET last_tap_ms = excluded.last_tap_ms
+      `).run(normalizedUid, nowMs);
+    }
+
+    if (device) {
+      db.prepare('UPDATE devices SET scans_today = scans_today + 1, last_heartbeat = ? WHERE id = ?').run(
+        'Baru saja',
+        String(device.id)
+      );
+    }
+
+    if (evaluation.status === 'rejected') {
+      const rejReason = evaluation.rejectionLabel ?? 'Kartu tidak terdaftar';
+      const memberName = evaluation.member?.name ?? `Kartu ${normalizedUid || 'Tidak Dikenal'}`;
+      insertActivityRow(
+        db,
+        {
+          id: makeId('act-rej', nowMs),
+          type: 'rejected',
+          eventType: 'rejection',
+          eventLabel: rejReason,
+          needsAttention: true,
+          memberName,
+          memberId: evaluation.member?.id,
+          facility: facilityName,
+          lockerCode: evaluation.openKey ?? undefined,
+          keyNumber: evaluation.openKeyNumber ?? null,
+          reason: rejReason,
+          deviceName,
+          timestamp: nowIso,
+        },
+        nowMs
+      );
+
+      return {
+        kioskState: 'rejected' as KioskState,
+        payload: {
+          direction: evaluation.event === 'tap_out' ? 'tap_out' : undefined,
+          memberName: evaluation.member?.name,
+          memberFirstName: evaluation.member ? getFirstName(evaluation.member.name) : undefined,
+          memberId: evaluation.member?.id,
+          memberInstitutionalId: evaluation.member?.institutionalId,
+          memberCategory: evaluation.member?.category,
+          photoUrl: evaluation.member?.photoUrl,
+          openKey: evaluation.openKey ?? null,
+          openKeyNumber: evaluation.openKeyNumber ?? null,
+          todayVisitCheckedInAtLabel: evaluation.todayVisitCheckedInAtLabel,
+          membershipStatusLabel: evaluation.member
+            ? evaluation.member.membership.status === 'active'
+              ? `Aktif s/d ${formatIndoDate(evaluation.member.membership.endsAt)}`
+              : evaluation.member.membership.status
+            : undefined,
+          membershipEndsAtLabel: evaluation.member
+            ? formatIndoDate(evaluation.member.membership.endsAt)
+            : undefined,
+          reasonTitle: evaluation.reasonTitle,
+          reasonAction: evaluation.reasonAction,
+        },
+        state: getFullState(db, nowMs),
+      };
+    }
+
+    if (evaluation.event === 'tap_out' && evaluation.openSession && evaluation.member) {
+      const member = evaluation.member;
+      const openSession = evaluation.openSession;
+      const durationSeconds = evaluation.durationSeconds ?? 0;
+      const flagged = Boolean(evaluation.flaggedBlockedCard);
+      const keyNum = evaluation.openKeyNumber ?? null;
+      const keyCode = evaluation.openKey ?? (keyNum ? formatLockerCode(keyNum) : null);
+
+      db.prepare(`
+        UPDATE attendance_sessions
+        SET event = 'tap_out',
+            status = 'completed',
+            check_out_at = ?,
+            duration_seconds = ?,
+            closed_by = 'tap',
+            flagged_for_review = ?,
+            flag_note = ?
+        WHERE session_id = ?
+      `).run(
+        nowIso,
+        durationSeconds,
+            flagged ? 1 : 0,
+        flagged
+          ? 'Kartu berstatus diblokir saat Tap OUT — perlu tinjauan petugas.'
+              : null,
+        openSession.sessionId
+      );
+
+      db.prepare("UPDATE members SET gym_presence = 'outside', updated_at = ? WHERE id = ?").run(
+        nowMs,
+        member.id
+      );
+
+      insertActivityRow(
+        db,
+        {
+          id: makeId('act-out', nowMs),
+          type: flagged ? 'warning' : 'success',
+          eventType: 'gym_out',
+          eventLabel: keyCode
+            ? `Tap OUT (${formatSecondsHMS(durationSeconds)}) · Kunci ${keyCode} Terkonfirmasi`
+            : `Tap OUT (${formatSecondsHMS(durationSeconds)})`,
+          needsAttention: flagged,
+          memberName: member.name,
+          memberId: member.id,
+          facility: openSession.facility,
+          lockerCode: keyCode ?? undefined,
+          keyNumber: keyNum,
+          deviceName,
+          timestamp: nowIso,
+        },
+        nowMs
+      );
+
+      return {
+        kioskState: 'success' as KioskState,
+        payload: {
+          direction: 'tap_out',
+          memberName: member.name,
+          memberFirstName: getFirstName(member.name),
+          memberId: member.id,
+          memberInstitutionalId: member.institutionalId,
+          memberCategory: member.category,
+          photoUrl: member.photoUrl,
+          checkedInAtLabel: formatWibTime(openSession.checkedInAt),
+          checkedOutAtLabel: formatWibTime(nowIso),
+          durationHms: formatSecondsHMS(durationSeconds),
+          hasOpenKey: false,
+          openKey: keyCode,
+          openKeyNumber: keyNum,
+          flaggedBlockedCard: flagged,
+          facility: openSession.facility,
+        },
+        state: getFullState(db, nowMs),
+      };
+    }
+
+    // TAP IN SUCCESS -> sequential lowest available locker allocation (#1..#40)
+    const member = evaluation.member!;
+    const assigned = evaluation.assignedLocker!;
+    const sessionId = makeId('ses', nowMs);
+    const assignmentId = makeId('lh', nowMs);
+
+    db.prepare(`
+      INSERT INTO attendance_sessions (
+        session_id, event, member_id, member_name, member_institutional_id,
+        member_photo_url, facility_id, facility, locker_number, checked_in_at,
+        check_out_at, duration_seconds, status, closed_by, closed_reason,
+        flagged_for_review, flag_note, membership_status, membership_ends_at,
+        device_name, created_ms
+      ) VALUES (?, 'check_in', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'active', NULL, NULL, 0, NULL, ?, ?, ?, ?)
+    `).run(
+      sessionId,
+      member.id,
+      member.name,
+      member.institutionalId,
+      member.photoUrl ?? null,
+      facilityId,
+      facilityName,
+      assigned.keyNumber,
+      nowIso,
+      member.membership.status,
+      member.membership.endsAt,
+      deviceName,
+      nowMs
+    );
+
+    db.prepare(`
+      UPDATE lockers
+      SET status = 'in_use',
+          holder_member_id = ?,
+          holder_institutional_id = ?,
+          holder_name = ?,
+          holder_photo_url = ?,
+          session_id = ?,
+          taken_at = ?,
+          tap_out_at = NULL
+      WHERE key_number = ? AND status = 'available' AND holder_member_id IS NULL
+    `).run(
+      member.id,
+      member.institutionalId,
+      member.name,
+      member.photoUrl ?? null,
+      sessionId,
+      nowIso,
+      assigned.keyNumber
+    );
+
+    db.prepare(`
+      INSERT INTO locker_assignments (
+        id, key_number, locker_code, member_id, member_institutional_id,
+        member_name, session_id, taken_at, tap_out_at, duration_seconds,
+        returned_at, confirmed_at, confirmed_by, status, note, created_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 'in_use', ?, ?)
+    `).run(
+      assignmentId,
+      assigned.keyNumber,
+      assigned.code,
+      member.id,
+      member.institutionalId,
+      member.name,
+      sessionId,
+      nowIso,
+      `Dialokasikan otomatis berurutan saat Tap IN di pintu masuk gym.`,
+      nowMs
+    );
+
+    db.prepare(`
+      UPDATE members
+      SET gym_presence = 'inside',
+          open_key = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(assigned.code, nowMs, member.id);
+
+    insertActivityRow(
+      db,
+      {
+        id: makeId('act-in', nowMs),
+        type: 'success',
+        eventType: 'gym_in',
+        eventLabel: `Tap IN · Kunci Loker ${assigned.code}`,
+        memberName: member.name,
+        memberId: member.id,
+        facility: facilityName,
+        lockerCode: assigned.code,
+        keyNumber: assigned.keyNumber,
+        deviceName,
+        timestamp: nowIso,
+      },
+      nowMs
+    );
+
+    return {
+      kioskState: 'success' as KioskState,
+      payload: {
+        direction: 'tap_in',
+        memberName: member.name,
+        memberFirstName: getFirstName(member.name),
+        memberId: member.id,
+        memberInstitutionalId: member.institutionalId,
+        memberCategory: member.category,
+        photoUrl: member.photoUrl,
+        checkedInAtLabel: formatWibTime(nowIso),
+        assignedKeyNumber: assigned.keyNumber,
+        assignedLockerCode: assigned.code,
+        membershipStatusLabel:
+          member.membership.status === 'active'
+            ? `Aktif s/d ${formatIndoDate(member.membership.endsAt)}`
+            : member.membership.status,
+        membershipEndsAtLabel: formatIndoDate(member.membership.endsAt),
+        facility: facilityName,
+      },
+      state: getFullState(db, nowMs),
+    };
+  });
+}
+
+export function confirmLockerReturn(
+  db: DatabaseSync,
+  input: {
+    keyNumber: number;
+    actorLabel: string;
+    note?: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  return withTransaction(db, () => {
+    const locker = db
+      .prepare('SELECT * FROM lockers WHERE key_number = ?')
+      .get(input.keyNumber) as Record<string, unknown> | undefined;
+
+    if (!locker) {
+      throw new DomainError(`Kunci loker #${input.keyNumber} tidak ditemukan.`, 404, 'LOCKER_NOT_FOUND');
+    }
+
+    const status = String(locker.status) as LockerStatus;
+    if (status === 'available' || status === 'maintenance') {
+      throw new DomainError(
+        `Kunci loker #${input.keyNumber} sedang berstatus ${status}, tidak ada pengembalian yang menunggu konfirmasi.`,
+        409,
+        'LOCKER_NOT_HELD'
+      );
+    }
+
+    const holderId = locker.holder_member_id ? String(locker.holder_member_id) : null;
+    const holderName = locker.holder_name ? String(locker.holder_name) : 'Anggota';
+    const lockerCode = String(locker.code);
+    const noteText = input.note?.trim()
+      ? `Pengembalian dikonfirmasi: ${input.note.trim()}`
+      : 'Kunci fisik diterima dan dikonfirmasi oleh admin.';
+
+    db.prepare(`
+      UPDATE locker_assignments
+      SET status = 'returned',
+          returned_at = ?,
+          confirmed_at = ?,
+          confirmed_by = ?,
+          note = ?
+      WHERE key_number = ? AND status IN ('assigned', 'in_use', 'return_pending', 'lost')
+    `).run(nowIso, nowIso, input.actorLabel, noteText, input.keyNumber);
+
+    db.prepare(`
+      UPDATE lockers
+      SET status = 'available',
+          holder_member_id = NULL,
+          holder_institutional_id = NULL,
+          holder_name = NULL,
+          holder_photo_url = NULL,
+          session_id = NULL,
+          taken_at = NULL,
+          tap_out_at = NULL,
+          maintenance_reason = NULL
+      WHERE key_number = ?
+    `).run(input.keyNumber);
+
+    if (holderId) {
+      db.prepare(`
+        UPDATE members
+        SET open_key = NULL,
+            updated_at = ?,
+            updated_by = ?
+        WHERE id = ?
+      `).run(nowMs, input.actorLabel, holderId);
+
+      insertMemberAuditRow(
+        db,
+        holderId,
+        input.actorLabel,
+        'Konfirmasi Pengembalian Kunci',
+        `Kunci loker ${lockerCode} dikonfirmasi kembali.${input.note?.trim() ? ` Catatan: ${input.note.trim()}` : ''}`,
+        nowMs
+      );
+    }
+
+    if (locker.session_id) {
+      db.prepare(`
+        UPDATE attendance_sessions
+        SET flagged_for_review = CASE WHEN closed_by = 'tap' THEN 0 ELSE flagged_for_review END,
+            flag_note = CASE WHEN closed_by = 'tap' THEN NULL ELSE flag_note END
+        WHERE session_id = ?
+      `).run(String(locker.session_id));
+    }
+
+    insertActivityRow(
+      db,
+      {
+        id: makeId('act-ret', nowMs),
+        type: 'success',
+        eventType: 'locker_return_confirmed',
+        eventLabel: `Pengembalian Kunci ${lockerCode} Dikonfirmasi`,
+        memberName: holderName,
+        memberId: holderId ?? undefined,
+        facility: 'Gym & Fitness Center',
+        lockerCode,
+        keyNumber: input.keyNumber,
+        actor: input.actorLabel,
+        deviceName: 'Dashboard Admin',
+        timestamp: nowIso,
+      },
+      nowMs
+    );
+
+    insertAuditRow(
+      db,
+      input.actorLabel,
+      'Konfirmasi Pengembalian Kunci',
+      `Kunci ${lockerCode} · ${holderName}`,
+      `Pengembalian kunci ${lockerCode} dikonfirmasi (${noteText}). Status kembali Tersedia.`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function correctLockerStatus(
+  db: DatabaseSync,
+  input: {
+    keyNumber: number;
+    action: 'revert_return' | 'set_maintenance' | 'finish_maintenance' | 'restore_lost_to_available';
+    reason: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const cleanReason = input.reason.trim();
+
+  if (cleanReason.length < 3) {
+    throw new DomainError('Alasan koreksi wajib diisi minimal 3 karakter untuk jejak audit.', 400, 'REASON_REQUIRED');
+  }
+
+  return withTransaction(db, () => {
+    const locker = db
+      .prepare('SELECT * FROM lockers WHERE key_number = ?')
+      .get(input.keyNumber) as Record<string, unknown> | undefined;
+
+    if (!locker) {
+      throw new DomainError(`Kunci loker #${input.keyNumber} tidak ditemukan.`, 404, 'LOCKER_NOT_FOUND');
+    }
+
+    const lockerCode = String(locker.code);
+    const currentStatus = String(locker.status) as LockerStatus;
+
+    if (input.action === 'revert_return') {
+      if (currentStatus !== 'available') {
+        throw new DomainError(
+          `Koreksi batal kembali hanya dapat dilakukan pada kunci berstatus Tersedia (saat ini: ${currentStatus}).`,
+          409,
+          'INVALID_CORRECTION_STATE'
+        );
+      }
+
+      const lastAssignment = db
+        .prepare(`
+          SELECT * FROM locker_assignments
+          WHERE key_number = ? AND status = 'returned'
+          ORDER BY created_ms DESC
+          LIMIT 1
+        `)
+        .get(input.keyNumber) as Record<string, unknown> | undefined;
+
+      if (!lastAssignment) {
+        throw new DomainError(
+          `Tidak ditemukan riwayat pengembalian sebelumnya untuk kunci ${lockerCode}.`,
+          404,
+          'NO_RETURN_HISTORY'
+        );
+      }
+
+      const memberId = String(lastAssignment.member_id);
+      const memberName = String(lastAssignment.member_name);
+      const memberInst = lastAssignment.member_institutional_id
+        ? String(lastAssignment.member_institutional_id)
+        : null;
+
+      // Ensure member doesn't already hold a different active key
+      const existingMemberActiveKey = db
+        .prepare(`
+          SELECT key_number FROM locker_assignments
+          WHERE member_id = ? AND status IN ('assigned', 'in_use', 'return_pending')
+          LIMIT 1
+        `)
+        .get(memberId) as { key_number: number } | undefined;
+
+      if (existingMemberActiveKey) {
+        throw new DomainError(
+          `${memberName} saat ini sudah menggunakan kunci #${existingMemberActiveKey.key_number}. Tidak dapat mengembalikan status kunci ${lockerCode} ke anggota yang sama.`,
+          409,
+          'MEMBER_ALREADY_HOLDS_KEY'
+        );
+      }
+
+      const memberRow = db.prepare('SELECT photo_url FROM members WHERE id = ?').get(memberId) as
+        | { photo_url: string | null }
+        | undefined;
+
+      db.prepare(`
+        UPDATE locker_assignments
+        SET status = 'return_pending',
+            returned_at = NULL,
+            confirmed_at = NULL,
+            confirmed_by = NULL,
+            note = ?
+        WHERE id = ?
+      `).run(`Koreksi Admin (${input.actorLabel}): ${cleanReason}`, String(lastAssignment.id));
+
+      db.prepare(`
+        UPDATE lockers
+        SET status = 'return_pending',
+            holder_member_id = ?,
+            holder_institutional_id = ?,
+            holder_name = ?,
+            holder_photo_url = ?,
+            session_id = ?,
+            taken_at = ?,
+            tap_out_at = ?,
+            maintenance_reason = NULL
+        WHERE key_number = ?
+      `).run(
+        memberId,
+        memberInst,
+        memberName,
+        memberRow?.photo_url ?? null,
+        lastAssignment.session_id ? String(lastAssignment.session_id) : null,
+        String(lastAssignment.taken_at),
+        lastAssignment.tap_out_at ? String(lastAssignment.tap_out_at) : nowIso,
+        input.keyNumber
+      );
+
+      db.prepare('UPDATE members SET open_key = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(
+        lockerCode,
+        nowMs,
+        input.actorLabel,
+        memberId
+      );
+
+      insertMemberAuditRow(
+        db,
+        memberId,
+        input.actorLabel,
+        'Koreksi Status Kunci Loker',
+        `Pengembalian kunci ${lockerCode} dibatalkan ke Menunggu Pengembalian. Alasan: ${cleanReason}`,
+        nowMs
+      );
+
+      insertActivityRow(
+        db,
+        {
+          id: makeId('act-corr', nowMs),
+          type: 'warning',
+          eventType: 'locker_correction',
+          eventLabel: `Koreksi Status Kunci ${lockerCode} -> Menunggu Pengembalian`,
+          needsAttention: true,
+          memberName,
+          memberId,
+          facility: 'Gym & Fitness Center',
+          lockerCode,
+          keyNumber: input.keyNumber,
+          actor: input.actorLabel,
+          reason: cleanReason,
+          deviceName: 'Dashboard Admin',
+          timestamp: nowIso,
+        },
+        nowMs
+      );
+
+      insertAuditRow(
+        db,
+        input.actorLabel,
+        'Koreksi Pengembalian Kunci',
+        `Kunci ${lockerCode} · ${memberName}`,
+        `Mengembalikan status kunci ${lockerCode} dari Tersedia ke Menunggu Pengembalian. Alasan: ${cleanReason}`,
+        nowMs
+      );
+
+      return getFullState(db, nowMs);
+    }
+
+    if (input.action === 'set_maintenance') {
+      if (currentStatus === 'in_use' || currentStatus === 'assigned' || currentStatus === 'return_pending') {
+        throw new DomainError(
+          `Kunci ${lockerCode} masih dipegang anggota (${locker.holder_name}). Konfirmasi pengembalian terlebih dahulu sebelum perawatan.`,
+          409,
+          'LOCKER_IN_USE'
+        );
+      }
+      db.prepare(`
+        UPDATE lockers
+        SET status = 'maintenance',
+            maintenance_reason = ?,
+            holder_member_id = NULL,
+            holder_institutional_id = NULL,
+            holder_name = NULL,
+            holder_photo_url = NULL,
+            session_id = NULL,
+            taken_at = NULL,
+            tap_out_at = NULL
+        WHERE key_number = ?
+      `).run(cleanReason, input.keyNumber);
+
+      insertActivityRow(
+        db,
+        {
+          id: makeId('act-mnt', nowMs),
+          type: 'warning',
+          eventType: 'admin_action',
+          eventLabel: `Kunci ${lockerCode} Masuk Perawatan`,
+          memberName: 'Sistem Inventaris Kunci',
+          facility: 'Gym & Fitness Center',
+          lockerCode,
+          keyNumber: input.keyNumber,
+          actor: input.actorLabel,
+          reason: cleanReason,
+          deviceName: 'Dashboard Admin',
+          timestamp: nowIso,
+        },
+        nowMs
+      );
+
+      insertAuditRow(
+        db,
+        input.actorLabel,
+        'Perawatan Kunci Loker',
+        `Kunci ${lockerCode}`,
+        `Kunci ${lockerCode} dinonaktifkan untuk perawatan. Alasan: ${cleanReason}`,
+        nowMs
+      );
+
+      return getFullState(db, nowMs);
+    }
+
+    if (input.action === 'finish_maintenance' || input.action === 'restore_lost_to_available') {
+      db.prepare(`
+        UPDATE lockers
+        SET status = 'available',
+            maintenance_reason = NULL,
+            holder_member_id = NULL,
+            holder_institutional_id = NULL,
+            holder_name = NULL,
+            holder_photo_url = NULL,
+            session_id = NULL,
+            taken_at = NULL,
+            tap_out_at = NULL
+        WHERE key_number = ?
+      `).run(input.keyNumber);
+
+      insertActivityRow(
+        db,
+        {
+          id: makeId('act-avail', nowMs),
+          type: 'success',
+          eventType: 'locker_correction',
+          eventLabel: `Kunci ${lockerCode} Diaktifkan Kembali (Tersedia)`,
+          memberName: 'Sistem Inventaris Kunci',
+          facility: 'Gym & Fitness Center',
+          lockerCode,
+          keyNumber: input.keyNumber,
+          actor: input.actorLabel,
+          reason: cleanReason,
+          deviceName: 'Dashboard Admin',
+          timestamp: nowIso,
+        },
+        nowMs
+      );
+
+      insertAuditRow(
+        db,
+        input.actorLabel,
+        'Aktifkan Kunci Loker Kembali',
+        `Kunci ${lockerCode}`,
+        `Kunci ${lockerCode} kembali ke status Tersedia. Catatan: ${cleanReason}`,
+        nowMs
+      );
+
+      return getFullState(db, nowMs);
+    }
+
+    throw new DomainError('Aksi koreksi tidak dikenali.', 400, 'UNKNOWN_ACTION');
+  });
+}
+
+export function markLockerLost(
+  db: DatabaseSync,
+  input: {
+    keyNumber: number;
+    note: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  return withTransaction(db, () => {
+    const locker = db
+      .prepare('SELECT * FROM lockers WHERE key_number = ?')
+      .get(input.keyNumber) as Record<string, unknown> | undefined;
+
+    if (!locker || !locker.holder_member_id) {
+      throw new DomainError(
+        `Kunci #${input.keyNumber} tidak sedang dipegang oleh anggota mana pun.`,
+        409,
+        'LOCKER_NO_HOLDER'
+      );
+    }
+
+    const holderId = String(locker.holder_member_id);
+    const holderName = String(locker.holder_name ?? 'Anggota');
+    const lockerCode = String(locker.code);
+
+    db.prepare("UPDATE lockers SET status = 'lost_key' WHERE key_number = ?").run(input.keyNumber);
+
+    db.prepare(`
+      UPDATE locker_assignments
+      SET status = 'lost',
+          note = ?
+      WHERE key_number = ? AND status IN ('assigned', 'in_use', 'return_pending')
+    `).run(`Hilang: ${input.note}`, input.keyNumber);
+
+    db.prepare(`
+      INSERT INTO fines (
+        id, member_id, member_name, locker_code, type, amount, status, reason, created_at, created_ms
+      ) VALUES (?, ?, ?, ?, 'lost_key', ?, 'unpaid', ?, ?, ?)
+    `).run(makeId('fine', nowMs), holderId, holderName, lockerCode, LOST_KEY_FINE_AMOUNT, input.note, nowIso, nowMs);
+
+    db.prepare(`
+      UPDATE members
+      SET open_key = NULL,
+          fine_status = 'unpaid',
+          updated_at = ?,
+          updated_by = ?
+      WHERE id = ?
+    `).run(nowMs, input.actorLabel, holderId);
+
+    insertMemberAuditRow(
+      db,
+      holderId,
+      input.actorLabel,
+      'Tandai Kunci Loker Hilang',
+      `Kunci ${lockerCode} hilang. Denda ${formatRupiah(LOST_KEY_FINE_AMOUNT)} diterbitkan. Catatan: ${input.note}`,
+      nowMs
+    );
+
+    insertActivityRow(
+      db,
+      {
+        id: makeId('act-lost', nowMs),
+        type: 'warning',
+        eventType: 'admin_action',
+        eventLabel: `Kunci ${lockerCode} Ditandai Hilang · Denda ${formatRupiah(LOST_KEY_FINE_AMOUNT)}`,
+        needsAttention: true,
+        memberName: holderName,
+        memberId: holderId,
+        facility: 'Gym & Fitness Center',
+        lockerCode,
+        keyNumber: input.keyNumber,
+        actor: input.actorLabel,
+        reason: input.note,
+        deviceName: 'Dashboard Admin',
+        timestamp: nowIso,
+      },
+      nowMs
+    );
+
+    insertAuditRow(
+      db,
+      input.actorLabel,
+      'Tandai Kunci Loker Hilang',
+      `${holderId} · Kunci ${lockerCode}`,
+      `Denda ${formatRupiah(LOST_KEY_FINE_AMOUNT)} diterbitkan untuk ${holderName}. Catatan: ${input.note}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function resolveFine(
+  db: DatabaseSync,
+  input: {
+    fineId: string;
+    action: 'paid' | 'waived' | 'cancelled';
+    reason?: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  return withTransaction(db, () => {
+    const fine = db.prepare('SELECT * FROM fines WHERE id = ?').get(input.fineId) as
+      | Record<string, unknown>
+      | undefined;
+
+    if (!fine) {
+      throw new DomainError('Data denda tidak ditemukan.', 404, 'FINE_NOT_FOUND');
+    }
+
+    const memberId = String(fine.member_id);
+    const memberName = String(fine.member_name);
+    const lockerCode = String(fine.locker_code);
+    const amount = Number(fine.amount);
+    const nextReason = input.reason?.trim() || (fine.reason ? String(fine.reason) : null);
+
+    db.prepare(`
+      UPDATE fines
+      SET status = ?, reason = ?, updated_at = ?, updated_by = ?
+      WHERE id = ?
+    `).run(input.action, nextReason, nowIso, input.actorLabel, input.fineId);
+
+    const unpaidRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM fines WHERE member_id = ? AND status = 'unpaid'")
+      .get(memberId) as { cnt: number };
+
+    db.prepare('UPDATE members SET fine_status = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(
+      unpaidRow.cnt > 0 ? 'unpaid' : 'none',
+      nowMs,
+      input.actorLabel,
+      memberId
+    );
+
+    if (input.action === 'paid' || input.action === 'cancelled') {
+      db.prepare(`
+        UPDATE lockers
+        SET status = 'available',
+            holder_member_id = NULL,
+            holder_institutional_id = NULL,
+            holder_name = NULL,
+            holder_photo_url = NULL,
+            session_id = NULL,
+            taken_at = NULL,
+            tap_out_at = NULL
+        WHERE code = ? AND status = 'lost_key'
+      `).run(lockerCode);
+    }
+
+    const actionText =
+      input.action === 'paid'
+        ? 'Pelunasan Denda Kunci Loker'
+        : input.action === 'waived'
+        ? 'Bebaskan Denda (Admin)'
+        : 'Batalkan Denda (Admin)';
+
+    insertMemberAuditRow(
+      db,
+      memberId,
+      input.actorLabel,
+      actionText,
+      `Denda kunci ${lockerCode} (${formatRupiah(amount)}) status: ${input.action}.${nextReason ? ` Catatan: ${nextReason}` : ''}`,
+      nowMs
+    );
+
+    insertAuditRow(
+      db,
+      input.actorLabel,
+      actionText,
+      `${memberId} · Kunci ${lockerCode}`,
+      `${memberName} · ${formatRupiah(amount)} (${input.action}).${nextReason ? ` Alasan: ${nextReason}` : ''}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function closeSessionManual(
+  db: DatabaseSync,
+  input: {
+    sessionId: string;
+    reason: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  return withTransaction(db, () => {
+    const sess = db
+      .prepare('SELECT * FROM attendance_sessions WHERE session_id = ?')
+      .get(input.sessionId) as Record<string, unknown> | undefined;
+
+    if (!sess) {
+      throw new DomainError('Sesi kehadiran tidak ditemukan.', 404, 'SESSION_NOT_FOUND');
+    }
+
+    const startMs = Date.parse(String(sess.checked_in_at));
+    const durationSeconds = Number.isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowMs - startMs) / 1000));
+    const memberId = String(sess.member_id);
+    const memberName = String(sess.member_name);
+    const lockerNum = sess.locker_number != null ? Number(sess.locker_number) : null;
+
+    db.prepare(`
+      UPDATE attendance_sessions
+      SET event = 'tap_out',
+          status = 'completed',
+          check_out_at = ?,
+          duration_seconds = ?,
+          closed_by = 'staff',
+          closed_reason = ?
+      WHERE session_id = ?
+    `).run(nowIso, durationSeconds, input.reason, input.sessionId);
+
+    db.prepare("UPDATE members SET gym_presence = 'outside', updated_at = ? WHERE id = ?").run(
+      nowMs,
+      memberId
+    );
+
+    // Note: Closing session manually does NOT auto-return the locker key; it transitions to return_pending!
+    if (lockerNum) {
+      db.prepare(`
+        UPDATE lockers
+        SET status = 'return_pending',
+            tap_out_at = ?
+        WHERE key_number = ? AND holder_member_id = ? AND status IN ('assigned', 'in_use')
+      `).run(nowIso, lockerNum, memberId);
+
+      db.prepare(`
+        UPDATE locker_assignments
+        SET status = 'return_pending',
+            tap_out_at = ?,
+            duration_seconds = ?
+        WHERE key_number = ? AND member_id = ? AND status IN ('assigned', 'in_use')
+      `).run(nowIso, durationSeconds, lockerNum, memberId);
+    }
+
+    insertAuditRow(
+      db,
+      input.actorLabel,
+      'Tutup Sesi Manual',
+      `${memberId} · ${memberName}`,
+      `Sesi di ${String(sess.facility)} ditutup manual. Alasan: ${input.reason}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function autoCloseOverdueSessionsDb(
+  db: DatabaseSync,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): { closedCount: number; state: FullAppState } {
+  const nowIso = new Date(nowMs).toISOString();
+
+  return withTransaction(db, () => {
+    const openRows = db
+      .prepare("SELECT * FROM attendance_sessions WHERE status IN ('active', 'overtime')")
+      .all() as Array<Record<string, unknown>>;
+
+    if (openRows.length === 0) {
+      return { closedCount: 0, state: getFullState(db, nowMs) };
+    }
+
+    for (const s of openRows) {
+      const startMs = Date.parse(String(s.checked_in_at));
+      const durationSeconds = Number.isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowMs - startMs) / 1000));
+      const memberId = String(s.member_id);
+      const lockerNum = s.locker_number != null ? Number(s.locker_number) : null;
+
+      db.prepare(`
+        UPDATE attendance_sessions
+        SET event = 'tap_out',
+            status = 'auto_closed',
+            check_out_at = ?,
+            duration_seconds = ?,
+            closed_by = 'system',
+            closed_reason = 'Ditutup otomatis sistem pada jam tutup operasional tanpa tap keluar.',
+            flagged_for_review = 1,
+            flag_note = 'Perlu tinjauan petugas (tidak tap keluar)'
+        WHERE session_id = ?
+      `).run(nowIso, durationSeconds, String(s.session_id));
+
+      db.prepare("UPDATE members SET gym_presence = 'outside' WHERE id = ?").run(memberId);
+
+      if (lockerNum) {
+        db.prepare(`
+          UPDATE lockers
+          SET status = 'return_pending',
+              tap_out_at = ?
+          WHERE key_number = ? AND holder_member_id = ? AND status IN ('assigned', 'in_use')
+        `).run(nowIso, lockerNum, memberId);
+
+        db.prepare(`
+          UPDATE locker_assignments
+          SET status = 'return_pending',
+              tap_out_at = ?,
+              duration_seconds = ?,
+              note = 'Sesi ditutup otomatis pada jam tutup · kunci loker menunggu pengembalian.'
+          WHERE key_number = ? AND member_id = ? AND status IN ('assigned', 'in_use')
+        `).run(nowIso, durationSeconds, lockerNum, memberId);
+      }
+    }
+
+    insertAuditRow(
+      db,
+      actorLabel,
+      'Auto-Tutup Jam Tutup',
+      `${openRows.length} Sesi Gym`,
+      'Sesi terbuka tanpa tap keluar ditutup otomatis sistem dan kunci loker ditandai Menunggu Pengembalian.',
+      nowMs
+    );
+
+    return { closedCount: openRows.length, state: getFullState(db, nowMs) };
+  });
+}
+
+export function createMemberDb(
+  db: DatabaseSync,
+  newMember: MemberRecord,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): FullAppState {
+  return withTransaction(db, () => {
+    db.prepare(`
+      INSERT INTO members (
+        id, name, photo_url, photo_consent_at, category, institutional_id,
+        institutional_id_approved, faculty_or_unit, phone, email, birth_date, gender,
+        address, emergency_contact_name, emergency_contact_phone, registered_at,
+        account_status, rfid_uid, membership_status, membership_plan_id,
+        membership_plan_name, membership_starts_at, membership_ends_at,
+        gym_presence, open_key, fine_status, updated_at, updated_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      newMember.id,
+      newMember.name,
+      newMember.photoUrl ?? null,
+      newMember.photoConsentAt ?? null,
+      newMember.category,
+      newMember.institutionalId,
+      newMember.institutionalIdApproved === false ? 0 : 1,
+      newMember.facultyOrUnit,
+      newMember.phone,
+      newMember.email ?? null,
+      newMember.birthDate,
+      newMember.gender ?? null,
+      newMember.address ?? null,
+      newMember.emergencyContactName ?? null,
+      newMember.emergencyContactPhone ?? null,
+      newMember.registeredAt,
+      newMember.accountStatus,
+      newMember.rfidUid,
+      newMember.membership.status,
+      newMember.membership.planId,
+      newMember.membership.planName,
+      newMember.membership.startsAt,
+      newMember.membership.endsAt,
+      newMember.gymPresence ?? 'outside',
+      newMember.openKey ?? null,
+      newMember.fineStatus ?? 'none',
+      nowMs,
+      actorLabel
+    );
+
+    for (const c of newMember.cards) {
+      db.prepare(`
+        INSERT INTO rfid_cards (member_id, uid, status, issued_date, revoked_date, reason)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(newMember.id, c.uid, c.status, c.issuedDate, c.revokedDate ?? null, c.reason ?? null);
+    }
+
+    newMember.membershipHistory.forEach((mh, idx) => {
+      db.prepare(`
+        INSERT INTO membership_history (
+          id, member_id, plan_id, plan_name, starts_at, ends_at, state,
+          payment_status, amount_paid, payment_method, created_at, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        mh.id,
+        newMember.id,
+        mh.planId,
+        mh.planName,
+        mh.startsAt,
+        mh.endsAt,
+        mh.state,
+        mh.paymentStatus,
+        mh.amountPaid,
+        mh.paymentMethod,
+        mh.createdAt,
+        newMember.membershipHistory.length - idx
+      );
+    });
+
+    for (const ma of newMember.auditTrail) {
+      insertMemberAuditRow(db, newMember.id, ma.actor, ma.action, ma.detail, nowMs);
+    }
+
+    insertAuditRow(
+      db,
+      actorLabel,
+      'Registrasi Anggota Baru',
+      `${newMember.id} · ${newMember.name}`,
+      `Kategori ${newMember.category}, Paket ${newMember.membership.planName}${newMember.rfidUid ? `, RFID ${newMember.rfidUid}` : ', tanpa kartu RFID'}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function updateMemberDb(
+  db: DatabaseSync,
+  input: {
+    memberId: string;
+    patch: Partial<MemberRecord>;
+    auditAction: string;
+    auditDetail: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  return withTransaction(db, () => {
+    const row = db.prepare('SELECT * FROM members WHERE id = ?').get(input.memberId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+
+    const p = input.patch;
+    db.prepare(`
+      UPDATE members
+      SET name = COALESCE(?, name),
+          category = COALESCE(?, category),
+          institutional_id = COALESCE(?, institutional_id),
+          photo_url = CASE WHEN ? IS NULL THEN photo_url WHEN ? = '' THEN NULL ELSE ? END,
+          photo_consent_at = COALESCE(?, photo_consent_at),
+          faculty_or_unit = COALESCE(?, faculty_or_unit),
+          phone = COALESCE(?, phone),
+          email = COALESCE(?, email),
+          birth_date = COALESCE(?, birth_date),
+          gender = COALESCE(?, gender),
+          address = COALESCE(?, address),
+          emergency_contact_name = COALESCE(?, emergency_contact_name),
+          emergency_contact_phone = COALESCE(?, emergency_contact_phone),
+          account_status = COALESCE(?, account_status),
+          updated_at = ?,
+          updated_by = ?
+      WHERE id = ?
+    `).run(
+      p.name ?? null,
+      p.category ?? null,
+      p.institutionalId ?? null,
+      p.photoUrl ?? null,
+      p.photoUrl ?? null,
+      p.photoUrl ?? null,
+      p.photoConsentAt ?? null,
+      p.facultyOrUnit ?? null,
+      p.phone ?? null,
+      p.email ?? null,
+      p.birthDate ?? null,
+      p.gender ?? null,
+      p.address ?? null,
+      p.emergencyContactName ?? null,
+      p.emergencyContactPhone ?? null,
+      p.accountStatus ?? null,
+      nowMs,
+      input.actorLabel,
+      input.memberId
+    );
+
+    insertMemberAuditRow(db, input.memberId, input.actorLabel, input.auditAction, input.auditDetail, nowMs);
+    insertAuditRow(
+      db,
+      input.actorLabel,
+      input.auditAction,
+      `${input.memberId} · ${p.name ?? String(row.name)}`,
+      input.auditDetail,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function deleteMemberDb(
+  db: DatabaseSync,
+  memberId: string,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): FullAppState {
+  return withTransaction(db, () => {
+    const row = db.prepare(
+      'SELECT id, name, gym_presence, open_key FROM members WHERE id = ?'
+    ).get(memberId) as
+      | { id: string; name: string; gym_presence: string; open_key: string | null }
+      | undefined;
+    if (!row) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+    const activeLockerAssignment = db.prepare(`
+      SELECT 1 FROM locker_assignments
+      WHERE member_id = ? AND status IN ('assigned', 'in_use', 'return_pending')
+      LIMIT 1
+    `).get(memberId);
+    if (row.gym_presence === 'inside' || row.open_key || activeLockerAssignment) {
+      throw new DomainError(
+        'Anggota masih berada di dalam gym atau memegang kunci loker. Selesaikan kunjungan dan pengembalian kunci sebelum menghapus.',
+        409,
+        'MEMBER_HAS_ACTIVE_PRESENCE'
+      );
+    }
+
+    db.prepare('DELETE FROM activity_logs WHERE member_id = ?').run(memberId);
+    db.prepare(`
+      UPDATE lockers
+      SET holder_member_id = NULL,
+          holder_institutional_id = NULL,
+          holder_name = NULL,
+          holder_photo_url = NULL,
+          session_id = NULL,
+          taken_at = NULL,
+          tap_out_at = NULL
+      WHERE holder_member_id = ?
+    `).run(memberId);
+    db.prepare('DELETE FROM members WHERE id = ?').run(memberId);
+    insertAuditRow(
+      db,
+      actorLabel,
+      'Hapus Anggota Permanen',
+      `${row.id} · ${row.name}`,
+      'Data anggota, kartu RFID, dan seluruh riwayat terkait dihapus permanen oleh Admin.',
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function enrollMemberCardDb(
+  db: DatabaseSync,
+  input: {
+    memberId: string;
+    newUid: string;
+    replaceOldUid?: string | null;
+    reason?: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const cleanUid = input.newUid.trim().toUpperCase();
+  const todayIso = getWibDateKey(nowMs) || '2026-11-28';
+
+  return withTransaction(db, () => {
+    const member = db.prepare('SELECT id, name FROM members WHERE id = ?').get(input.memberId) as
+      | { id: string; name: string }
+      | undefined;
+    if (!member) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+
+    if (input.replaceOldUid) {
+      db.prepare(`
+        UPDATE rfid_cards
+        SET status = 'Diganti', revoked_date = ?, reason = ?
+        WHERE member_id = ? AND uid = ?
+      `).run(todayIso, input.reason ?? 'Diganti kartu baru', input.memberId, input.replaceOldUid);
+    } else {
+      db.prepare(`
+        UPDATE rfid_cards
+        SET status = 'Diganti', revoked_date = ?, reason = ?
+        WHERE member_id = ? AND status = 'Aktif'
+      `).run(todayIso, input.reason ?? 'Diganti kartu baru', input.memberId);
+    }
+
+    db.prepare(`
+      INSERT INTO rfid_cards (member_id, uid, status, issued_date)
+      VALUES (?, ?, 'Aktif', ?)
+    `).run(input.memberId, cleanUid, todayIso);
+
+    db.prepare('UPDATE members SET rfid_uid = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(
+      cleanUid,
+      nowMs,
+      input.actorLabel,
+      input.memberId
+    );
+
+    const action = input.replaceOldUid ? 'Ganti Kartu RFID' : 'Daftarkan Kartu RFID';
+    const detail = input.replaceOldUid
+      ? `UID baru ${cleanUid} menggantikan UID ${input.replaceOldUid}${input.reason ? ` (${input.reason})` : ''}.`
+      : `UID baru ${cleanUid} ditautkan ke profil anggota.`;
+
+    insertMemberAuditRow(db, input.memberId, input.actorLabel, action, detail, nowMs);
+    insertAuditRow(db, input.actorLabel, action, `${member.id} · ${member.name}`, detail, nowMs);
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function updateCardStatusDb(
+  db: DatabaseSync,
+  input: {
+    memberId: string;
+    uid: string;
+    nextStatus: CardStatus;
+    reason?: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const todayIso = getWibDateKey(nowMs) || '2026-11-28';
+
+  return withTransaction(db, () => {
+    if (!['Aktif', 'Diblokir', 'Hilang', 'Diganti'].includes(input.nextStatus)) {
+      throw new DomainError('Status kartu tidak valid.', 400, 'INVALID_CARD_STATUS');
+    }
+
+    const member = db.prepare('SELECT id, name FROM members WHERE id = ?').get(input.memberId) as
+      | { id: string; name: string }
+      | undefined;
+    if (!member) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+
+    const card = db
+      .prepare('SELECT uid FROM rfid_cards WHERE member_id = ? AND uid = ?')
+      .get(input.memberId, input.uid) as { uid: string } | undefined;
+    if (!card) {
+      throw new DomainError('Kartu RFID tidak ditemukan.', 404, 'CARD_NOT_FOUND');
+    }
+
+    const updateResult = db.prepare(`
+      UPDATE rfid_cards
+      SET status = ?,
+          revoked_date = ?,
+          reason = ?
+      WHERE member_id = ? AND uid = ?
+    `).run(
+      input.nextStatus,
+      input.nextStatus === 'Aktif' ? null : todayIso,
+      input.nextStatus === 'Aktif' ? null : input.reason?.trim() || null,
+      input.memberId,
+      input.uid
+    );
+    if (updateResult.changes !== 1) {
+      throw new DomainError('Kartu RFID tidak ditemukan.', 404, 'CARD_NOT_FOUND');
+    }
+
+    const activeCard = db
+      .prepare("SELECT uid FROM rfid_cards WHERE member_id = ? AND status = 'Aktif' ORDER BY id DESC LIMIT 1")
+      .get(input.memberId) as { uid: string } | undefined;
+
+    db.prepare('UPDATE members SET rfid_uid = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(
+      activeCard?.uid ?? '',
+      nowMs,
+      input.actorLabel,
+      input.memberId
+    );
+
+    const action =
+      input.nextStatus === 'Aktif'
+        ? 'Buka Blokir Kartu'
+        : input.nextStatus === 'Diblokir'
+          ? 'Blokir Kartu'
+          : input.nextStatus === 'Hilang'
+            ? 'Tandai Kartu Hilang'
+            : 'Tandai Kartu Diganti';
+    const detail = `Kartu UID ${input.uid} diubah menjadi ${input.nextStatus}${input.reason ? ` (${input.reason})` : ''}.`;
+
+    insertMemberAuditRow(db, input.memberId, input.actorLabel, action, detail, nowMs);
+    insertAuditRow(db, input.actorLabel, action, `${member.id} · ${member.name}`, detail, nowMs);
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function renewOrChangePlanDb(
+  db: DatabaseSync,
+  input: {
+    memberId: string;
+    pkg: MembershipPackage;
+    mode: 'renew' | 'change';
+    paymentStatus: PaymentStatus;
+    paymentMethod: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const todayIso = getWibDateKey(nowMs) || '2026-11-28';
+
+  return withTransaction(db, () => {
+    const member = db.prepare('SELECT * FROM members WHERE id = ?').get(input.memberId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!member) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+
+    const startsAt =
+      input.mode === 'renew' &&
+      String(member.membership_status) === 'active' &&
+      String(member.membership_ends_at) >= todayIso
+        ? String(member.membership_ends_at)
+        : todayIso;
+    const endsAt = addMonthsToIsoDate(startsAt, input.pkg.durationMonths);
+    const amountPaid = input.paymentStatus === 'Belum dibayar' ? 0 : input.pkg.priceAmount;
+
+    db.prepare(`
+      UPDATE members
+      SET membership_status = 'active',
+          membership_plan_id = ?,
+          membership_plan_name = ?,
+          membership_starts_at = ?,
+          membership_ends_at = ?,
+          updated_at = ?,
+          updated_by = ?
+      WHERE id = ?
+    `).run(input.pkg.id, input.pkg.name, startsAt, endsAt, nowMs, input.actorLabel, input.memberId);
+
+    const maxSort = db
+      .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM membership_history WHERE member_id = ?')
+      .get(input.memberId) as { m: number };
+
+    db.prepare(`
+      INSERT INTO membership_history (
+        id, member_id, plan_id, plan_name, starts_at, ends_at, state,
+        payment_status, amount_paid, payment_method, created_at, sort_order
+      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+    `).run(
+      makeId('mh', nowMs),
+      input.memberId,
+      input.pkg.id,
+      input.pkg.name,
+      startsAt,
+      endsAt,
+      input.paymentStatus,
+      amountPaid,
+      input.paymentMethod,
+      todayIso,
+      (maxSort?.m ?? 0) + 1
+    );
+
+    const action = input.mode === 'renew' ? 'Perpanjang Membership' : 'Ubah Paket Membership';
+    const detail = `${input.pkg.name} (${startsAt} s/d ${endsAt}) · ${input.paymentStatus} via ${input.paymentMethod}`;
+
+    insertMemberAuditRow(db, input.memberId, input.actorLabel, action, detail, nowMs);
+    insertAuditRow(db, input.actorLabel, action, `${String(member.id)} · ${String(member.name)}`, detail, nowMs);
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function cancelMembershipDb(
+  db: DatabaseSync,
+  input: {
+    memberId: string;
+    reason: string;
+    actorLabel: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  return withTransaction(db, () => {
+    const member = db.prepare('SELECT * FROM members WHERE id = ?').get(input.memberId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!member) {
+      throw new DomainError('Anggota tidak ditemukan.', 404, 'MEMBER_NOT_FOUND');
+    }
+
+    db.prepare(`
+      UPDATE members
+      SET membership_status = 'cancelled',
+          updated_at = ?,
+          updated_by = ?
+      WHERE id = ?
+    `).run(nowMs, input.actorLabel, input.memberId);
+
+    db.prepare(`
+      UPDATE membership_history
+      SET state = 'cancelled'
+      WHERE id = (
+        SELECT id FROM membership_history
+        WHERE member_id = ?
+        ORDER BY sort_order DESC, created_at DESC
+        LIMIT 1
+      )
+    `).run(input.memberId);
+
+    const detail = `Paket ${String(member.membership_plan_name)} dibatalkan. Alasan: ${input.reason}`;
+    insertMemberAuditRow(db, input.memberId, input.actorLabel, 'Batalkan Membership', detail, nowMs);
+    insertAuditRow(db, input.actorLabel, 'Batalkan Membership', `${String(member.id)} · ${String(member.name)}`, detail, nowMs);
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function savePackageDb(
+  db: DatabaseSync,
+  plan: MembershipPackage,
+  isNew: boolean,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): FullAppState {
+  return withTransaction(db, () => {
+    if (isNew) {
+      const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM packages').get() as { m: number };
+      db.prepare(`
+        INSERT INTO packages (
+          id, name, audience, eligible_categories_json, duration, duration_months,
+          price_amount, price_display, recommended, active, benefits_json, cta_label, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        plan.id,
+        plan.name,
+        plan.audience,
+        JSON.stringify(plan.eligibleCategories),
+        plan.duration,
+        plan.durationMonths,
+        plan.priceAmount,
+        plan.priceDisplay,
+        plan.recommended ? 1 : 0,
+        plan.active ? 1 : 0,
+        JSON.stringify(plan.benefits),
+        plan.ctaLabel,
+        (maxSort?.m ?? 0) + 1
+      );
+    } else {
+      db.prepare(`
+        UPDATE packages
+        SET name = ?, audience = ?, eligible_categories_json = ?, duration = ?,
+            duration_months = ?, price_amount = ?, price_display = ?, recommended = ?,
+            active = ?, benefits_json = ?, cta_label = ?
+        WHERE id = ?
+      `).run(
+        plan.name,
+        plan.audience,
+        JSON.stringify(plan.eligibleCategories),
+        plan.duration,
+        plan.durationMonths,
+        plan.priceAmount,
+        plan.priceDisplay,
+        plan.recommended ? 1 : 0,
+        plan.active ? 1 : 0,
+        JSON.stringify(plan.benefits),
+        plan.ctaLabel,
+        plan.id
+      );
+    }
+
+    insertAuditRow(
+      db,
+      actorLabel,
+      isNew ? 'Buat Paket Membership' : 'Ubah Paket Membership',
+      plan.name,
+      `${plan.priceDisplay} · ${plan.duration} · Kategori: ${plan.eligibleCategories.join(', ')}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function togglePackageDb(
+  db: DatabaseSync,
+  planId: string,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): FullAppState {
+  return withTransaction(db, () => {
+    const pkg = db.prepare('SELECT id, name, active FROM packages WHERE id = ?').get(planId) as
+      | { id: string; name: string; active: number }
+      | undefined;
+    if (!pkg) {
+      throw new DomainError('Paket membership tidak ditemukan.', 404, 'PACKAGE_NOT_FOUND');
+    }
+
+    const nextActive = pkg.active ? 0 : 1;
+    db.prepare('UPDATE packages SET active = ? WHERE id = ?').run(nextActive, planId);
+
+    insertAuditRow(
+      db,
+      actorLabel,
+      nextActive ? 'Aktifkan Paket Membership' : 'Nonaktifkan Paket Membership',
+      pkg.name,
+      nextActive
+        ? 'Paket kembali tersedia untuk pendaftaran baru.'
+        : 'Paket disembunyikan dari pendaftaran baru; keanggotaan lama tetap berjalan.',
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function toggleDeviceDb(
+  db: DatabaseSync,
+  deviceId: string,
+  reason: string | undefined,
+  actorLabel: string,
+  nowMs: number = Date.now()
+): FullAppState {
+  return withTransaction(db, () => {
+    const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!dev) {
+      throw new DomainError('Perangkat tidak ditemukan.', 404, 'DEVICE_NOT_FOUND');
+    }
+
+    const restoring = dev.status === 'disabled' || dev.status === 'offline';
+    db.prepare('UPDATE devices SET status = ?, last_heartbeat = ?, last_error_code = ? WHERE id = ?').run(
+      restoring ? 'online' : 'disabled',
+      restoring ? 'Baru saja' : 'Dinonaktifkan Admin',
+      null,
+      deviceId
+    );
+
+    insertAuditRow(
+      db,
+      actorLabel,
+      restoring ? 'Aktifkan Perangkat' : 'Nonaktifkan Perangkat',
+      String(dev.name),
+      restoring
+        ? `${String(dev.name)} kembali aktif (Online).`
+        : `${String(dev.name)} dinonaktifkan. Alasan: ${reason ?? '-'}`,
+      nowMs
+    );
+
+    return getFullState(db, nowMs);
+  });
+}
+
+export function recordRejectionDb(
+  db: DatabaseSync,
+  input: {
+    reason: RejectionReason | string;
+    memberName: string;
+    facilityName?: string;
+    deviceName?: string;
+    errorCode?: string;
+    nowMs?: number;
+  }
+): FullAppState {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  return withTransaction(db, () => {
+    insertActivityRow(
+      db,
+      {
+        id: makeId('act-rej', nowMs),
+        type: 'rejected',
+        eventType: 'rejection',
+        eventLabel: input.reason,
+        needsAttention: true,
+        memberName: input.memberName,
+        facility: input.facilityName ?? 'Gym & Fitness Center',
+        reason: input.reason,
+        deviceName: input.deviceName ?? 'Perangkat RFID Pintu Masuk Gym',
+        errorCode: input.errorCode,
+        timestamp: nowIso,
+      },
+      nowMs
+    );
+    return getFullState(db, nowMs);
+  });
+}
+
+export { TOTAL_LOCKER_KEYS };
