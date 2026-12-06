@@ -1,20 +1,4 @@
-::: {align="center"}
-`<img width="1200" height="475" alt="UB Sport Center" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />`{=html}
-```{=html}
-<h1>
-```
-UB Sport Center
-```{=html}
-</h1>
-```
-```{=html}
-<p>
-```
-Sistem manajemen pusat olahraga berbasis RFID
-```{=html}
-</p>
-```
-:::
+
 
 # Kelompok 1
 
